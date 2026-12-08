@@ -11,21 +11,48 @@ Puerto por defecto: 8088 (Sin colisiones con OpenSSH, Stunnel, Dropbear, BHTTP, 
 
 import os
 import sys
+import hmac
 import json
 import time
 import socket
+import secrets
 import logging
 import argparse
 import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
-# Importar el motor de base de datos
+# Importar el motor de base de datos y provisionamiento
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import crisdev_db
+import crisdev_provisioner
 
+API_HOST = os.environ.get("CRISDEV_API_HOST", "127.0.0.1")
 API_PORT = int(os.environ.get("CRISDEV_API_PORT", 8088))
-ADMIN_TOKEN = os.environ.get("CRISDEV_ADMIN_TOKEN", "CRISDEV_SECRET_ADMIN_KEY_2026")
+TOKEN_FILE = os.environ.get("CRISDEV_ADMIN_TOKEN_FILE", "/etc/crisdev/api_admin.token")
+
+
+def _load_or_create_admin_token() -> str:
+    env_token = os.environ.get("CRISDEV_ADMIN_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    try:
+        if os.path.isfile(TOKEN_FILE):
+            with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+            if len(val) >= 24:
+                return val
+        os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+        generated = secrets.token_hex(32)
+        with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write(generated + "\n")
+        os.chmod(TOKEN_FILE, 0o600)
+        return generated
+    except Exception:
+        return secrets.token_hex(32)
+
+
+ADMIN_TOKEN = _load_or_create_admin_token()
 START_TIME = time.time()
 
 logging.basicConfig(
@@ -207,10 +234,10 @@ class CrisDevApiHandler(BaseHTTPRequestHandler):
             }, 200)
             return
 
-        # ── 2. ENDPOINTS DE ADMINISTRACIÓN (PROTEGIDOS POR TOKEN) ──
+        # ── 2. ENDPOINTS DE ADMINISTRACIÓN (PROTEGIDOS POR TOKEN EN 127.0.0.1) ──
 
         auth_header = self.headers.get("X-Admin-Token", "")
-        if auth_header != ADMIN_TOKEN:
+        if not hmac.compare_digest(auth_header, ADMIN_TOKEN):
             self._send_response_json({"error": "No autorizado: Token de administrador no proporcionado o inválido."}, 401)
             return
 
@@ -226,6 +253,48 @@ class CrisDevApiHandler(BaseHTTPRequestHandler):
                 self._send_response_json({"error": str(e)}, 500)
             return
 
+        # B) Estado de nodo y certificado maestro (httpconexion.lic)
+        if path == "/api/v1/admin/cert/status":
+            try:
+                status = crisdev_provisioner.get_node_status()
+                cert_full = crisdev_provisioner.get_cert_pem_and_status()
+                status["cert"] = cert_full
+                self._send_response_json(status, 200)
+            except Exception as e:
+                self._send_response_json({"success": False, "error": str(e)}, 500)
+            return
+
+        # C) Listar usuarios Premium / Tokens
+        if path == "/api/v1/admin/users":
+            try:
+                search_q = query.get("q", [""])[0]
+                st_filter = query.get("status", [""])[0]
+                users = crisdev_provisioner.list_users_summary(search=search_q, status_filter=st_filter)
+                self._send_response_json({"success": True, "users": users, "count": len(users)}, 200)
+            except Exception as e:
+                self._send_response_json({"success": False, "error": str(e)}, 500)
+            return
+
+        # D) Exportar lote completo de usuarios + certificado para replicación
+        if path == "/api/v1/admin/users/export-bundle":
+            try:
+                bundle = crisdev_provisioner.export_sync_bundle()
+                self._send_response_json(bundle, 200)
+            except Exception as e:
+                self._send_response_json({"success": False, "error": str(e)}, 500)
+            return
+
+        # E) Listar nodos registrados
+        if path == "/api/v1/admin/nodes":
+            try:
+                conn = crisdev_db.get_db_connection()
+                rows = conn.execute("SELECT id, node_code, node_name, country_code, public_ip, api_port, is_master, status, last_heartbeat, online_users FROM nodes ORDER BY is_master DESC, id ASC").fetchall()
+                conn.close()
+                self._send_response_json({"success": True, "nodes": [dict(r) for r in rows]}, 200)
+            except Exception as e:
+                self._send_response_json({"success": False, "error": str(e)}, 500)
+            return
+
         self._send_response_json({"error": "Endpoint no encontrado", "path": path}, 404)
 
     def do_POST(self):
@@ -233,11 +302,14 @@ class CrisDevApiHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/")
 
         auth_header = self.headers.get("X-Admin-Token", "")
-        if auth_header != ADMIN_TOKEN:
+        if not hmac.compare_digest(auth_header, ADMIN_TOKEN):
             self._send_response_json({"error": "No autorizado: Token de administrador no proporcionado o inválido."}, 401)
             return
 
         content_len = int(self.headers.get("Content-Length", 0))
+        if content_len < 0 or content_len > 2 * 1024 * 1024:
+            self._send_response_json({"error": "Payload demasiado grande"}, 413)
+            return
         post_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else ""
 
         # A) /api/v1/admin/sync (Publicar catálogo desde el GEN o Bot)
@@ -294,16 +366,69 @@ class CrisDevApiHandler(BaseHTTPRequestHandler):
                 self._send_response_json({"success": False, "error": str(e)}, 500)
             return
 
+        # C) Instalar / verificar certificado en nodo
+        if path == "/api/v1/admin/cert/install":
+            try:
+                data = json.loads(post_body or "{}")
+                res = crisdev_provisioner.install_cert(
+                    pem_b64=str(data.get("pem_b64") or ""),
+                    password=str(data.get("password") or ""),
+                )
+                self._send_response_json(res, 200)
+            except crisdev_provisioner.ProvisionError as e:
+                self._send_response_json({"success": False, "error": str(e)}, 400)
+            except Exception as e:
+                self._send_response_json({"success": False, "error": str(e)}, 500)
+            return
+
+        # D) Registrar o actualizar usuario SSH / Token aToken
+        if path in ["/api/v1/admin/users/upsert", "/api/v1/admin/users/token"]:
+            try:
+                data = json.loads(post_body or "{}")
+                if path.endswith("/token"):
+                    data["user_type"] = "TOKEN"
+                res = crisdev_provisioner.upsert_user(data)
+                self._send_response_json(res, 200)
+            except crisdev_provisioner.ProvisionError as e:
+                self._send_response_json({"success": False, "error": str(e)}, 400)
+            except Exception as e:
+                self._send_response_json({"success": False, "error": str(e)}, 500)
+            return
+
+        # E) Acciones sobre usuario (renew, lock, unlock, reset_hwid, change_limit, change_password, delete)
+        if path == "/api/v1/admin/users/action":
+            try:
+                data = json.loads(post_body or "{}")
+                res = crisdev_provisioner.user_action(data)
+                self._send_response_json(res, 200)
+            except crisdev_provisioner.ProvisionError as e:
+                self._send_response_json({"success": False, "error": str(e)}, 400)
+            except Exception as e:
+                self._send_response_json({"success": False, "error": str(e)}, 500)
+            return
+
+        # F) Sincronización en lote (certificado + todos los usuarios)
+        if path == "/api/v1/admin/users/sync-batch":
+            try:
+                data = json.loads(post_body or "{}")
+                res = crisdev_provisioner.apply_sync_bundle(data)
+                self._send_response_json(res, 200)
+            except crisdev_provisioner.ProvisionError as e:
+                self._send_response_json({"success": False, "error": str(e)}, 400)
+            except Exception as e:
+                self._send_response_json({"success": False, "error": str(e)}, 500)
+            return
+
         self._send_response_json({"error": "Endpoint POST no reconocido", "path": path}, 404)
 
     def log_message(self, format, *args):
         pass
 
-def run_server(port=API_PORT):
+def run_server(port=API_PORT, host=API_HOST):
     crisdev_db.init_db()
-    server_address = ("0.0.0.0", port)
+    server_address = (host, port)
     httpd = ThreadedHTTPServer(server_address, CrisDevApiHandler)
-    logging.info(f"⚡ Servidor API REST CRISDEV escuchando en: http://0.0.0.0:{port}")
+    logging.info(f"⚡ Servidor API REST CRISDEV escuchando en modo seguro: http://{host}:{port}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -312,6 +437,7 @@ def run_server(port=API_PORT):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="CRISDEV VPS REST API Server")
+    parser.add_argument("--host", default=API_HOST, help="Host de escucha (default seguro: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=API_PORT, help="Puerto de escucha HTTP (default: 8088)")
     args = parser.parse_args()
-    run_server(args.port)
+    run_server(args.port, args.host)

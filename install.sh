@@ -143,6 +143,325 @@ choose_timezone() {
     sleep 1
 }
 
+# ── 3. MANTENIBILIDAD, TRÁFICO Y HARDENING BASE (INSTALACIÓN Y ACTUALIZACIÓN) ──
+apply_vps_maintainability_and_traffic() {
+    echo -e "${YELLOW}[*]${NC} Aplicando hardening de tráfico, persistencia y mantenibilidad..."
+
+    local ssh_port
+    ssh_port=$(grep -E '^Port ' /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' | head -n1)
+    [[ -z "$ssh_port" || ! "$ssh_port" =~ ^[0-9]+$ ]] && ssh_port=22
+
+    # 1) Paquetes de observabilidad, DNS acelerado, protección SSH y persistencia de firewall (no interactivo)
+    if command -v apt-get >/dev/null 2>&1; then
+        local need_pkgs=()
+        command -v vnstat >/dev/null 2>&1 || need_pkgs+=("vnstat")
+        command -v fail2ban-client >/dev/null 2>&1 || need_pkgs+=("fail2ban")
+        command -v netfilter-persistent >/dev/null 2>&1 || need_pkgs+=("iptables-persistent")
+        command -v smartdns >/dev/null 2>&1 || need_pkgs+=("smartdns")
+        if [[ ${#need_pkgs[@]} -gt 0 ]]; then
+            echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections 2>/dev/null || true
+            echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections 2>/dev/null || true
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need_pkgs[@]}" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # 2) Habilitar vnStat (histórico persistente de tráfico diario/mensual)
+    if command -v vnstat >/dev/null 2>&1; then
+        systemctl enable --now vnstat >/dev/null 2>&1 || true
+    fi
+
+    # 3) Configurar Fail2Ban para SSH (anti fuerza bruta sin bloquear túneles válidos)
+    if command -v fail2ban-client >/dev/null 2>&1; then
+        mkdir -p /etc/fail2ban/jail.d
+        cat > /etc/fail2ban/jail.d/crisdev-sshd.conf << EOF_F2B
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1
+bantime.increment = true
+bantime.factor = 2
+bantime.maxtime = 24h
+
+[sshd]
+enabled = true
+port = ${ssh_port}
+filter = sshd
+maxretry = 6
+findtime = 10m
+bantime = 1h
+EOF_F2B
+        if fail2ban-client -t >/dev/null 2>&1; then
+            systemctl enable fail2ban >/dev/null 2>&1 || true
+            systemctl restart fail2ban >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # 4) Cuota estricta de logs en systemd-journald (evita crecimiento sin límite en disco/RAM)
+    mkdir -p /etc/systemd/journald.conf.d
+    cat > /etc/systemd/journald.conf.d/99-crisdev-limits.conf << 'EOF_JOURNAL'
+[Journal]
+SystemMaxUse=200M
+RuntimeMaxUse=64M
+MaxRetentionSec=7day
+Compress=yes
+EOF_JOURNAL
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+    journalctl --vacuum-size=200M >/dev/null 2>&1 || true
+
+    # 5) Eliminar cron contraproducente de drop_caches cada hora
+    if [[ -f /etc/cron.d/auto_opt_vps ]]; then
+        rm -f /etc/cron.d/auto_opt_vps 2>/dev/null || true
+    fi
+
+    # 6) Consolidar sysctl.d en un único archivo maestro (elimina solapamientos)
+    modprobe tcp_bbr 2>/dev/null || true
+    mkdir -p /etc/sysctl.d
+    rm -f \
+        /etc/sysctl.d/97-crisdev-badvpn-tuning.conf \
+        /etc/sysctl.d/98-crisdev-ws-gaming.conf \
+        /etc/sysctl.d/99-bbr-crisdev.conf \
+        /etc/sysctl.d/99-crisdev-bhttp.conf \
+        /etc/sysctl.d/99-crisdev-cdn-tuning.conf \
+        /etc/sysctl.d/99-crisdev-v2ray-bbr.conf 2>/dev/null || true
+
+    cat > /etc/sysctl.d/99-crisdev-master.conf << 'EOF_SYSCTL_MASTER'
+# ==============================================================================
+#  SSH-CRIS / HTTP CONEXIÓN — MASTER KERNEL TUNING (BBR + UDP + ANTI-CGNAT)
+# ==============================================================================
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
+
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+
+# Buffers TCP/UDP de alta velocidad (64 MB max para Hysteria/UDP y alta concurrencia)
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.core.optmem_max = 2048576
+net.ipv4.tcp_rmem = 4096 87380 67108864
+net.ipv4.tcp_wmem = 4096 65536 67108864
+net.ipv4.udp_rmem_min = 65536
+net.ipv4.udp_wmem_min = 65536
+net.ipv4.udp_mem = 65536 131072 262144
+net.ipv4.conf.all.rp_filter = 0
+net.ipv4.conf.default.rp_filter = 0
+
+# Latencia, MTU probing y Keepalive agresivo Anti-CGNAT (Tigo/Claro/Movistar)
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 30
+net.ipv4.tcp_keepalive_intvl = 5
+net.ipv4.tcp_keepalive_probes = 3
+net.ipv4.ip_local_port_range = 10240 65535
+
+# Concurrencia y colas (consistente con wsproxy-c 16384+ y hcr-server 8192+)
+net.core.netdev_max_backlog = 100000
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 8000
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.tcp_max_tw_buckets = 2000000
+net.netfilter.nf_conntrack_max = 262144
+net.netfilter.nf_conntrack_udp_timeout = 30
+net.netfilter.nf_conntrack_udp_timeout_stream = 120
+fs.file-max = 2097152
+EOF_SYSCTL_MASTER
+    sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-crisdev-master.conf >/dev/null 2>&1 || true
+
+    # 7) Deshabilitar servicios de escritorio/hardware innecesarios en VPS cloud
+    for _bloat in fwupd.service fwupd-refresh.timer udisks2.service upower.service packagekit.service; do
+        systemctl disable --now "$_bloat" >/dev/null 2>&1 || true
+    done
+
+    # 8) Drop-ins de LimitNOFILE=65535 + OOMScoreAdjust para servicios críticos
+    local _need_reload=0
+    local _svc_entry _svc_name _svc_oom _drop_dir _drop_file
+    for _svc_entry in "ssh:-800" "stunnel4:-700" "dropbear:-700" "crisdev-hcr:-800" "badvpn-udpgw:-500"; do
+        _svc_name="${_svc_entry%%:*}"
+        _svc_oom="${_svc_entry##*:}"
+        _drop_dir="/etc/systemd/system/${_svc_name}.service.d"
+        _drop_file="${_drop_dir}/99-crisdev.conf"
+        mkdir -p "$_drop_dir"
+        cat > "$_drop_file" << EOF_DROPIN
+[Service]
+LimitNOFILE=65535
+OOMScoreAdjust=${_svc_oom}
+EOF_DROPIN
+        _need_reload=1
+    done
+
+    # 9) Tuning específico por protocolo (sshd, stunnel4, dropbear, ws-c, hysteria, checkuser)
+    # 9a) OpenSSH: MaxStartups 150:30:600 y MaxSessions 200 (con validación sshd -t)
+    if [[ -f /etc/ssh/sshd_config ]]; then
+        cp -af /etc/ssh/sshd_config /etc/ssh/sshd_config.crisdev.bak 2>/dev/null || true
+        grep -q "^MaxStartups" /etc/ssh/sshd_config 2>/dev/null && \
+            sed -i 's/^MaxStartups.*/MaxStartups 150:30:600/' /etc/ssh/sshd_config || \
+            echo "MaxStartups 150:30:600" >> /etc/ssh/sshd_config
+        grep -q "^MaxSessions" /etc/ssh/sshd_config 2>/dev/null && \
+            sed -i 's/^MaxSessions.*/MaxSessions 200/' /etc/ssh/sshd_config || \
+            echo "MaxSessions 200" >> /etc/ssh/sshd_config
+        if ! sshd -t >/dev/null 2>&1; then
+            cp -af /etc/ssh/sshd_config.crisdev.bak /etc/ssh/sshd_config 2>/dev/null || true
+        fi
+    fi
+
+    # 9b) Stunnel4: TIMEOUTidle = 300 y sslVersionMin = TLSv1.2
+    local _stunnel_changed=0
+    if [[ -f /etc/stunnel/stunnel.conf ]]; then
+        if grep -qE '^TIMEOUTidle\s*=\s*43200' /etc/stunnel/stunnel.conf 2>/dev/null; then
+            sed -i 's/^TIMEOUTidle\s*=\s*43200/TIMEOUTidle = 300/' /etc/stunnel/stunnel.conf 2>/dev/null || true
+            _stunnel_changed=1
+        elif ! grep -qE '^TIMEOUTidle\s*=' /etc/stunnel/stunnel.conf 2>/dev/null; then
+            sed -i '/^client\s*=/a TIMEOUTidle = 300' /etc/stunnel/stunnel.conf 2>/dev/null || true
+            _stunnel_changed=1
+        fi
+        if ! grep -qE '^sslVersionMin\s*=' /etc/stunnel/stunnel.conf 2>/dev/null; then
+            sed -i '/^client\s*=/a sslVersionMin = TLSv1.2' /etc/stunnel/stunnel.conf 2>/dev/null || true
+            _stunnel_changed=1
+        fi
+    fi
+
+    # 9c) Dropbear: ventana de recepción 512 KB (mejor rendimiento en 4G/LTE)
+    local _dropbear_changed=0
+    if [[ -f /etc/default/dropbear ]] && grep -q '^DROPBEAR_RECEIVE_WINDOW=65536' /etc/default/dropbear 2>/dev/null; then
+        sed -i 's/^DROPBEAR_RECEIVE_WINDOW=65536/DROPBEAR_RECEIVE_WINDOW=524288/' /etc/default/dropbear 2>/dev/null || true
+        _dropbear_changed=1
+    fi
+
+    # 9d) WebSocket C: IDLE_TIMEOUT=300 (evita acumulación de sockets zombis)
+    local _wsc_changed=0
+    if [[ -f /etc/crisdev/ws-c.conf ]] && grep -q '^IDLE_TIMEOUT=0$' /etc/crisdev/ws-c.conf 2>/dev/null; then
+        sed -i 's/^IDLE_TIMEOUT=0$/IDLE_TIMEOUT=300/' /etc/crisdev/ws-c.conf 2>/dev/null || true
+        _wsc_changed=1
+    fi
+
+    # 9e) Hysteria y CheckUser: nivel de log warn y límites de memoria/FDs
+    if [[ -f /etc/systemd/system/hysteria-server.service ]]; then
+        if grep -q 'HYSTERIA_LOG_LEVEL=debug' /etc/systemd/system/hysteria-server.service 2>/dev/null; then
+            sed -i 's/HYSTERIA_LOG_LEVEL=debug/HYSTERIA_LOG_LEVEL=warn/' /etc/systemd/system/hysteria-server.service 2>/dev/null || true
+            _need_reload=1
+        fi
+        if ! grep -q '^MemoryMax=' /etc/systemd/system/hysteria-server.service 2>/dev/null; then
+            sed -i '/^LimitNOFILE=/a MemoryMax=1536M' /etc/systemd/system/hysteria-server.service 2>/dev/null || true
+            _need_reload=1
+        fi
+    fi
+    if [[ -f /etc/systemd/system/crisdev-checkuser.service ]]; then
+        if ! grep -q '^LimitNOFILE=' /etc/systemd/system/crisdev-checkuser.service 2>/dev/null; then
+            sed -i '/^RestartSec=/a LimitNOFILE=16384\nMemoryMax=256M' /etc/systemd/system/crisdev-checkuser.service 2>/dev/null || true
+            _need_reload=1
+        fi
+    fi
+
+    if [[ "$_need_reload" -eq 1 ]]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl is-active --quiet ssh 2>/dev/null && sshd -t >/dev/null 2>&1 && systemctl restart ssh >/dev/null 2>&1 || true
+        systemctl is-active --quiet stunnel4 2>/dev/null && systemctl restart stunnel4 >/dev/null 2>&1 || true
+        systemctl is-active --quiet dropbear 2>/dev/null && systemctl restart dropbear >/dev/null 2>&1 || true
+        systemctl is-active --quiet crisdev-hcr 2>/dev/null && systemctl restart crisdev-hcr >/dev/null 2>&1 || true
+        systemctl is-active --quiet badvpn-udpgw 2>/dev/null && systemctl restart badvpn-udpgw >/dev/null 2>&1 || true
+        systemctl is-active --quiet hysteria-server 2>/dev/null && systemctl restart hysteria-server >/dev/null 2>&1 || true
+        systemctl is-active --quiet crisdev-checkuser.service 2>/dev/null && systemctl restart crisdev-checkuser.service >/dev/null 2>&1 || true
+    fi
+    if [[ "$_wsc_changed" -eq 1 ]] && systemctl is-active --quiet crisdev-ws-c 2>/dev/null; then
+        systemctl restart crisdev-ws-c >/dev/null 2>&1 || true
+    fi
+    if [[ "$_stunnel_changed" -eq 1 && "$_need_reload" -eq 0 ]] && systemctl is-active --quiet stunnel4 2>/dev/null; then
+        systemctl restart stunnel4 >/dev/null 2>&1 || true
+    fi
+    if [[ "$_dropbear_changed" -eq 1 && "$_need_reload" -eq 0 ]] && systemctl is-active --quiet dropbear 2>/dev/null; then
+        systemctl restart dropbear >/dev/null 2>&1 || true
+    fi
+
+    # 10) SmartDNS local acelerado (127.0.0.1:5353, caché 100k, serve-expired)
+    if command -v smartdns >/dev/null 2>&1; then
+        mkdir -p /etc/smartdns /etc/systemd/system/smartdns.service.d
+        cat > /etc/smartdns/smartdns.conf << 'EOF_SMARTDNS'
+server-name smartdns-vps
+bind 127.0.0.1:5353
+server 1.1.1.1:53 -group global -blacklist-ip -check-edns
+server 1.0.0.1:53 -group global -blacklist-ip -check-edns
+server 8.8.8.8:53 -group global -blacklist-ip
+server 8.8.4.4:53 -group global -blacklist-ip
+speed-check-mode ping,tcp:80,tcp:443
+cache-size 100000
+cache-persist no
+prefetch-domain yes
+serve-expired yes
+serve-expired-ttl 86400
+serve-expired-reply-ttl 3
+rr-ttl-min 300
+rr-ttl-max 86400
+log-level error
+EOF_SMARTDNS
+        cat > /etc/systemd/system/smartdns.service.d/99-crisdev.conf << 'EOF_SD_DROP'
+[Service]
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+MemoryMax=128M
+EOF_SD_DROP
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable --now smartdns >/dev/null 2>&1 || true
+        systemctl restart smartdns >/dev/null 2>&1 || true
+        sleep 1
+        if ss -uln 2>/dev/null | grep -q '127\.0\.0\.1:5353'; then
+            mkdir -p /etc/systemd/resolved.conf.d
+            cat > /etc/systemd/resolved.conf.d/99-crisdev-smartdns.conf << 'EOF_RESOLVED'
+[Resolve]
+DNS=127.0.0.1:5353
+FallbackDNS=1.1.1.1 8.8.8.8
+DNSStubListener=yes
+Cache=yes
+EOF_RESOLVED
+            systemctl restart systemd-resolved >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # 11) Reglas mangle MSS Clamping anti-fragmentación 4G/LTE (1360 global + 1220 en 80/8090) y deduplicación INPUT
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -t mangle -C PREROUTING -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss 1361:65535 -j TCPMSS --set-mss 1360 2>/dev/null || \
+            iptables -t mangle -A PREROUTING -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss 1361:65535 -j TCPMSS --set-mss 1360 2>/dev/null || true
+        iptables -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
+            iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+        iptables -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss 1361:65535 -j TCPMSS --set-mss 1360 2>/dev/null || \
+            iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss 1361:65535 -j TCPMSS --set-mss 1360 2>/dev/null || true
+        iptables -t mangle -C OUTPUT -p tcp --sport 80 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || \
+            iptables -t mangle -A OUTPUT -p tcp --sport 80 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+        iptables -t mangle -C OUTPUT -p tcp --sport 8090 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || \
+            iptables -t mangle -A OUTPUT -p tcp --sport 8090 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+
+        # Deduplicar reglas repetidas de udp dport 36712 en INPUT si existen
+        local _dup_cnt
+        _dup_cnt=$(iptables -S INPUT 2>/dev/null | grep -c -- '-p udp -m udp --dport 36712 -j ACCEPT' || echo 0)
+        while [[ "$_dup_cnt" -gt 1 ]]; do
+            iptables -D INPUT -p udp --dport 36712 -j ACCEPT 2>/dev/null || break
+            _dup_cnt=$((_dup_cnt - 1))
+        done
+    fi
+
+    # 12) Persistir reglas iptables actuales (NAT port-hopping UDP + MSS clamping)
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1 || true
+    elif [[ -d /etc/iptables ]]; then
+        iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+    fi
+
+    echo -e "${GREEN}[✔]${NC} Hardening de tráfico, SmartDNS, vnStat, Fail2Ban, LimitNOFILE, MSS y sysctl maestro aplicados."
+}
+
 if [[ "$IS_UPDATE" -eq 1 && ( "${1:-}" == "--update" || "${1:-}" == "-u" || "${1:-}" == "update" ) ]]; then
     echo -e "${CYAN}============================================================${NC}"
     echo -e "${WHITE}   ⚡ ACTUALIZACIÓN LIMPIA — HTTP CONEXIÓN (SOLO SCRIPT) ⚡${NC}"
@@ -215,10 +534,14 @@ if [[ "$IS_UPDATE" -eq 1 && ( "${1:-}" == "--update" || "${1:-}" == "-u" || "${1
         curl -fsSL "$REPO_RAW/$_py_mod" -o "$INSTALL_DIR/$_py_mod" 2>/dev/null || true
         chmod +x "$INSTALL_DIR/$_py_mod" 2>/dev/null || true
     done
+    systemctl is-active --quiet crisdev-checkuser.service 2>/dev/null && systemctl restart crisdev-checkuser.service >/dev/null 2>&1 || true
+
+    apply_vps_maintainability_and_traffic
 
     echo ""
     echo -e "${GREEN}✔ ACTUALIZACIÓN LIMPIA COMPLETADA.${NC}"
-    echo -e "${WHITE}  • No se instalaron paquetes ni se activó ningún puerto automáticamente.${NC}"
+    echo -e "${WHITE}  • No se activó ningún puerto ni protocolo adicional.${NC}"
+    echo -e "${WHITE}  • Hardening de tráfico, Fail2Ban, vnStat, journald y sysctl maestro sincronizados.${NC}"
     echo -e "${WHITE}  • Ejecuta ${GREEN}menu${WHITE} para administrar tus protocolos.${NC}\n"
     exit 0
 fi
@@ -230,12 +553,14 @@ fi
 
 echo -e "${YELLOW}[1/4]${NC} Actualizando repositorios e instalando paquetes base..."
 if command -v apt-get >/dev/null 2>&1; then
+    echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections 2>/dev/null || true
+    echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections 2>/dev/null || true
     DEBIAN_FRONTEND=noninteractive apt-get update -y -qq >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl wget git jq openssl stunnel4 ufw fail2ban \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl wget git jq openssl stunnel4 ufw fail2ban vnstat smartdns \
         socat netcat-openbsd python3 libssl-dev screen nano unzip iproute2 procps net-tools \
-        build-essential cmake make gcc g++ iptables >/dev/null 2>&1 || true
+        build-essential cmake make gcc g++ iptables iptables-persistent >/dev/null 2>&1 || true
 elif command -v yum >/dev/null 2>&1; then
-    yum install -y -q curl wget git jq openssl stunnel ufw fail2ban socat python3 screen nano unzip iproute procps-ng net-tools gcc gcc-c++ make cmake iptables >/dev/null 2>&1 || true
+    yum install -y -q curl wget git jq openssl stunnel ufw fail2ban vnstat socat python3 screen nano unzip iproute procps-ng net-tools gcc gcc-c++ make cmake iptables >/dev/null 2>&1 || true
 fi
 echo -e "${GREEN}[✔]${NC} Dependencias listas."
 
@@ -293,35 +618,12 @@ else
 fi
 chmod +x /bin/* /bin/v2ray/* "$INSTALL_DIR/Modulos/v2ray/"* 2>/dev/null || true
 
-# Configurar Auto-Optimizador de Memoria RAM / Swap
+# Copiar optimizador manual de RAM sin programar drop_caches cada hora
 if [[ -f "/bin/optimizar_vps.sh" ]]; then
     cp -af "/bin/optimizar_vps.sh" /usr/local/bin/optimizar_vps.sh 2>/dev/null || true
     chmod +x /usr/local/bin/optimizar_vps.sh /bin/optimizar_vps.sh
-    echo "0 * * * * root /usr/local/bin/optimizar_vps.sh >/dev/null 2>&1" > /etc/cron.d/auto_opt_vps
-    chmod 644 /etc/cron.d/auto_opt_vps
-    if [[ -f /etc/sysctl.conf ]] && ! grep -q "^vm.swappiness" /etc/sysctl.conf 2>/dev/null; then
-        echo "vm.swappiness=10" >> /etc/sysctl.conf
-    fi
-    sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
 fi
-
-# Tuning Kernel TCP/BBR Persistente (Alta concurrencia V2Ray/WS/SSH en 4G/LTE)
-cat > /etc/sysctl.d/99-crisdev-v2ray-bbr.conf << 'EOF_SYSCTL'
-# CRISDEV — Kernel TCP/BBR Tuning Persistente (V2Ray / WebSocket / SSH)
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 87380 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_slow_start_after_idle = 0
-net.core.somaxconn = 65535
-net.core.netdev_max_backlog = 16384
-net.ipv4.tcp_max_syn_backlog = 8192
-EOF_SYSCTL
-sysctl -p /etc/sysctl.d/99-crisdev-v2ray-bbr.conf >/dev/null 2>&1 || true
+rm -f /etc/cron.d/auto_opt_vps 2>/dev/null || true
 
 # Copiar o descargar herramientas de Install/
 _inst_files=(
@@ -449,6 +751,8 @@ WorkingDirectory=/opt/ssh-cris
 ExecStart=/usr/bin/python3 /opt/ssh-cris/crisdev_checkuser.py
 Restart=always
 RestartSec=3
+LimitNOFILE=16384
+MemoryMax=256M
 StandardOutput=null
 StandardError=journal
 
@@ -689,22 +993,6 @@ EOF
 # Alias de compatibilidad hacia el servicio activo
 ln -sfn /etc/systemd/system/crisdev-ws-c.service /etc/systemd/system/sshplus-ws.service 2>/dev/null || true
 
-# 5. Tuning TCP Agresivo Anti-Desconexión Móvil (Tigo, Claro, Movistar, CGNAT)
-cat > /etc/sysctl.d/99-crisdev-cdn-tuning.conf << 'EOF'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.ipv4.tcp_slow_start_after_idle = 0
-net.core.somaxconn = 8192
-net.ipv4.tcp_max_syn_backlog = 8192
-net.ipv4.tcp_tw_reuse = 1
-# Sondeo TCP agresivo a los 30s para evitar que las antenas CGNAT maten el túnel
-net.ipv4.tcp_keepalive_time = 30
-net.ipv4.tcp_keepalive_intvl = 5
-net.ipv4.tcp_keepalive_probes = 3
-net.ipv4.tcp_fin_timeout = 15
-EOF
-sysctl --system >/dev/null 2>&1 || true
-
 # Eliminar arranques legacy de wsproxy.py en /etc/autostart y liberar sockets colgados
 [[ -f /etc/autostart ]] && sed -i '/wsproxy\.py/d' /etc/autostart 2>/dev/null || true
 pkill -9 -f 'wsproxy.py' 2>/dev/null || true
@@ -814,19 +1102,6 @@ if [[ -s /etc/bhttp/bhttp-server.c ]] && command -v gcc >/dev/null 2>&1; then
         BHTTP_C_BUILT=1
     fi
 fi
-
-cat > /etc/sysctl.d/99-crisdev-bhttp.conf << 'EOF_SYSCTL_BHTTP_INST'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_fastopen = 3
-net.core.somaxconn = 16384
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 87380 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
-EOF_SYSCTL_BHTTP_INST
-sysctl -p /etc/sysctl.d/99-crisdev-bhttp.conf >/dev/null 2>&1 || true
 
 if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]]; then
     if [[ "$BHTTP_C_BUILT" -eq 0 ]]; then
@@ -1083,55 +1358,7 @@ BASHRC_BANNER
 
 echo -e "${GREEN}[✔]${NC} Banner exclusivo de bienvenida HTTP Conexión configurado."
 
-echo -e "${YELLOW}[4/4]${NC} Optimizando Kernel TCP BBR, puertos SSH base y firewall..."
-modprobe tcp_bbr 2>/dev/null || true
-mkdir -p /etc/sysctl.d
-cat > /etc/sysctl.d/99-bbr-crisdev.conf << 'EOF_BBR'
-# ==============================================================================
-#  SSH-CRIS / HTTP CONEXIÓN — TCP BBR & BUFFER OPTIMIZER (sysctl)
-# ==============================================================================
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1
-
-# Buffers de Socket TCP y UDP de alta velocidad (64 MB)
-net.core.rmem_max = 67108864
-net.core.wmem_max = 67108864
-net.core.rmem_default = 262144
-net.core.wmem_default = 262144
-net.core.optmem_max = 2048576
-
-# Rangos de memoria TCP (min, default, max)
-net.ipv4.tcp_rmem = 4096 87380 67108864
-net.ipv4.tcp_wmem = 4096 65536 67108864
-net.ipv4.udp_rmem_min = 16384
-net.ipv4.udp_wmem_min = 16384
-
-# Optimizaciones de Latencia, Keepalive Anti-CGNAT y Red
-net.ipv4.tcp_window_scaling = 1
-net.ipv4.tcp_timestamps = 1
-net.ipv4.tcp_sack = 1
-net.ipv4.tcp_dsack = 1
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_no_metrics_save = 1
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_keepalive_time = 60
-net.ipv4.tcp_keepalive_intvl = 10
-net.ipv4.tcp_keepalive_probes = 6
-net.ipv4.ip_local_port_range = 10240 65535
-
-# Conexiones simultáneas y cola de red
-net.core.netdev_max_backlog = 100000
-net.core.somaxconn = 65535
-net.ipv4.tcp_max_syn_backlog = 65535
-net.ipv4.tcp_max_tw_buckets = 2000000
-fs.file-max = 2097152
-EOF_BBR
-sysctl -p /etc/sysctl.d/99-bbr-crisdev.conf >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+echo -e "${YELLOW}[4/4]${NC} Optimizando Kernel TCP BBR, puertos SSH base, Fail2Ban, vnStat y persistencia..."
 
 sed -i 's/#*AllowTcpForwarding.*/AllowTcpForwarding yes/' /etc/ssh/sshd_config 2>/dev/null || true
 sed -i 's/#*GatewayPorts.*/GatewayPorts yes/' /etc/ssh/sshd_config 2>/dev/null || true
@@ -1149,9 +1376,8 @@ SSH_CUR_PORT=$(grep -E '^Port ' /etc/ssh/sshd_config 2>/dev/null | awk '{print $
 [[ -z "$SSH_CUR_PORT" || ! "$SSH_CUR_PORT" =~ ^[0-9]+$ ]] && SSH_CUR_PORT=22
 iptables -C INPUT -p tcp --dport "$SSH_CUR_PORT" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$SSH_CUR_PORT" -j ACCEPT 2>/dev/null || true
 ufw allow "$SSH_CUR_PORT"/tcp >/dev/null 2>&1 || true
-if [[ -d /etc/iptables ]]; then
-    iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
-fi
+
+apply_vps_maintainability_and_traffic
 
 echo ""
 echo -e "${GREEN}════════════════════════════════════════════════════════════${NC}"

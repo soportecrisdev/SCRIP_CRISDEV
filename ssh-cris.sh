@@ -260,16 +260,21 @@ scan_bhttp_tls_raw_port() {
 
 apply_bhttp_kernel_tuning() {
     mkdir -p /etc/sysctl.d /etc/bhttp
+    if [[ -f /etc/sysctl.d/99-crisdev-master.conf ]]; then
+        rm -f /etc/sysctl.d/99-crisdev-bhttp.conf 2>/dev/null || true
+        sysctl --system >/dev/null 2>&1 || true
+        return 0
+    fi
     cat > /etc/sysctl.d/99-crisdev-bhttp.conf << 'EOF_SYSCTL_BHTTP'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_fastopen = 3
-net.core.somaxconn = 16384
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 87380 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.somaxconn = 65535
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.ipv4.tcp_rmem = 4096 87380 67108864
+net.ipv4.tcp_wmem = 4096 65536 67108864
 EOF_SYSCTL_BHTTP
     sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-crisdev-bhttp.conf >/dev/null 2>&1 || true
 }
@@ -1354,10 +1359,11 @@ inst_ssl() {
             cat > /etc/stunnel/stunnel.conf << EOF
 cert = /etc/stunnel/stunnel.pem
 client = no
+sslVersionMin = TLSv1.2
 socket = a:SO_REUSEADDR=1
 socket = l:TCP_NODELAY=1
 socket = r:TCP_NODELAY=1
-TIMEOUTidle = 43200
+TIMEOUTidle = 300
 
 [ssh-ssl]
 accept = $porta
@@ -1406,7 +1412,7 @@ NO_START=0
 DROPBEAR_PORT=$main_port
 DROPBEAR_EXTRA_ARGS="$extra_args"
 DROPBEAR_BANNER=""
-DROPBEAR_RECEIVE_WINDOW=65536
+DROPBEAR_RECEIVE_WINDOW=524288
 EOF
             sed -i 's/NO_START=1/NO_START=0/' /etc/default/dropbear 2>/dev/null || true
             systemctl unmask dropbear >/dev/null 2>&1 || true
@@ -1453,7 +1459,7 @@ NO_START=0
 DROPBEAR_PORT=$main_port
 DROPBEAR_EXTRA_ARGS="$extra_args"
 DROPBEAR_BANNER=""
-DROPBEAR_RECEIVE_WINDOW=65536
+DROPBEAR_RECEIVE_WINDOW=524288
 EOF
                 sed -i 's/NO_START=1/NO_START=0/' /etc/default/dropbear 2>/dev/null || true
                 systemctl unmask dropbear >/dev/null 2>&1 || true
@@ -2584,23 +2590,86 @@ hyst_write_service() {
     sysctl -w net.core.wmem_max=67108864 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 
+    cat > /usr/local/bin/crisdev-hyst-auth << 'PYAUTH'
+#!/usr/bin/env python3
+import crypt, hmac, os, pwd, spwd, sys, time
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(1)
+    auth_str = sys.argv[2].strip()
+    if not auth_str:
+        sys.exit(1)
+    if ":" not in auth_str:
+        mp_file = "/etc/hysteria/master_passwords"
+        if os.path.isfile(mp_file):
+            try:
+                with open(mp_file, "r", encoding="utf-8", errors="ignore") as f:
+                    for ln in f:
+                        val = ln.strip()
+                        if val and not val.startswith("#") and hmac.compare_digest(val, auth_str):
+                            sys.exit(0)
+            except Exception:
+                pass
+        sys.exit(1)
+    user, password = auth_str.split(":", 1)
+    user = user.strip()
+    if not user or user == "root":
+        sys.exit(1)
+    try:
+        pw = pwd.getpwnam(user)
+        if pw.pw_uid < 1000:
+            sys.exit(1)
+        sp = spwd.getspnam(user)
+        h = sp.sp_pwdp or ""
+        if not h or h.startswith("!") or h.startswith("*"):
+            sys.exit(1)
+        if sp.sp_expire and sp.sp_expire > 0 and int(time.time() // 86400) > sp.sp_expire:
+            sys.exit(1)
+        try:
+            calc = crypt.crypt(password, h)
+            if calc and hmac.compare_digest(calc, h):
+                sys.exit(0)
+        except Exception:
+            pass
+    except KeyError:
+        pass
+    senha_file = f"/etc/SSHPlus/senha/{user}"
+    if os.path.isfile(senha_file):
+        try:
+            with open(senha_file, "r", encoding="utf-8", errors="ignore") as f:
+                stored = f.read().strip()
+                if stored and hmac.compare_digest(stored, password):
+                    sys.exit(0)
+        except Exception:
+            pass
+    sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+PYAUTH
+    chmod 755 /usr/local/bin/crisdev-hyst-auth 2>/dev/null || true
+
     cat >"$HYST_SERVICE" <<EOF
 [Unit]
-Description=SSHPlus Hysteria v1.3.5 Server (UDP CRIS)
-After=network.target network-online.target
+Description=SSHPlus Hysteria v1.3.5 Server (UDP CRIS Pro)
+After=network.target network-online.target smartdns.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
-Environment=HYSTERIA_LOG_LEVEL=debug
+Environment=HYSTERIA_LOG_LEVEL=warn
 ExecStartPre=-${HYST_IPTABLES} apply
 ExecStart=/usr/local/bin/hysteria1 -c ${HYST_CONF} server
 ExecStopPost=-${HYST_IPTABLES} clear
 WorkingDirectory=${HYST_DIR}
 Restart=always
 RestartSec=3
-LimitNOFILE=65535
+LimitNOFILE=524288
+MemoryMax=1536M
+OOMScoreAdjust=-800
+Nice=-5
 
 [Install]
 WantedBy=multi-user.target
@@ -2610,24 +2679,34 @@ EOF
 }
 
 hyst_write_config() {
-    local port="$1" rules="$2" obfs="$3" auth_block
-    auth_block="$(hyst_build_auth_list)"
+    local port="$1" rules="$2" obfs="$3" resolver_line=""
     mkdir -p "$HYST_DIR"
     if [[ ! -f "$HYST_CERT" || ! -f "$HYST_KEY" ]]; then
         openssl req -x509 -newkey rsa:2048 -days 3650 -nodes \
             -keyout "$HYST_KEY" -out "$HYST_CERT" -subj "/CN=crisdev.online" >/dev/null 2>&1
     fi
+    if systemctl is-active --quiet smartdns 2>/dev/null; then
+        resolver_line='  "resolver": "udp://127.0.0.1:5353",'
+    fi
     cat >"$HYST_CONF" <<EOF
 {
   "listen": ":${port}",
+  "protocol": "udp",
   "cert": "${HYST_CERT}",
   "key": "${HYST_KEY}",
   "obfs": "$obfs",
+  "recv_window_conn": 16777216,
+  "recv_window_client": 67108864,
+  "max_conn_client": 4096,
+  "disable_mtu_discovery": true,
+  "disable_udp": false,
+  "resolve_preference": "4",
+${resolver_line}
   "auth": {
-    "mode": "passwords",
-    "config": [
-${auth_block}
-    ]
+    "mode": "external",
+    "config": {
+      "cmd": "/usr/local/bin/crisdev-hyst-auth"
+    }
   }
 }
 EOF
@@ -2934,7 +3013,8 @@ clear_rules() {
 }
 apply_rules() {
     clear_rules
-    iptables -I INPUT 1 -p udp --dport "${u_port}" -j ACCEPT >/dev/null 2>&1 || true
+    iptables -C INPUT -p udp --dport "${u_port}" -j ACCEPT >/dev/null 2>&1 || \
+        iptables -I INPUT 1 -p udp --dport "${u_port}" -j ACCEPT >/dev/null 2>&1 || true
     [[ -z "\$HYST_RULES" || "\$HYST_RULES" = "none" || "\$HYST_RULES" = "0" ]] && return 0
     iptables -t nat -N "\$CHAIN" >/dev/null 2>&1 || true
     iptables -t nat -I PREROUTING 1 -p udp -j "\$CHAIN" >/dev/null 2>&1 || true
@@ -2944,6 +3024,7 @@ apply_rules() {
         [[ -z "\$item" || "\$item" = "53" || "\$item" = "5300" ]] && continue
         iptables -t nat -A "\$CHAIN" -p udp --dport "\$item" -j REDIRECT --to-ports "${u_port}" >/dev/null 2>&1 || true
     done
+    command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
 }
 case "\$ACTION" in
     apply) apply_rules ;;
@@ -2954,7 +3035,6 @@ EOF
     chmod +x "$HYST_IPTABLES" 2>/dev/null || true
     "$HYST_IPTABLES" apply 2>/dev/null || true
     ufw allow "${u_port}/udp" >/dev/null 2>&1 || true
-    iptables -I INPUT 1 -p udp --dport "${u_port}" -j ACCEPT 2>/dev/null || true
 
     hyst_write_service
     systemctl unmask hysteria-server.service 2>/dev/null || true
@@ -3618,19 +3698,24 @@ auth:
 
 ${obfs_block}
 
+ignoreClientBandwidth: true
+disableUDP: false
+udpIdleTimeout: 60s
+
+quic:
+  initStreamReceiveWindow: 8388608
+  maxStreamReceiveWindow: 16777216
+  initConnReceiveWindow: 20971520
+  maxConnReceiveWindow: 41943040
+  maxIdleTimeout: 60s
+  maxIncomingStreams: 2048
+  disablePathMTUDiscovery: true
+
 masquerade:
   type: proxy
   proxy:
     url: https://${sni_domain}
     rewriteHost: true
-
-bandwidth:
-  up: 100 mbps
-  down: 100 mbps
-
-ignoreClientBandwidth: false
-disableUDP: false
-udpIdleTimeout: 60s
 EOF
     chmod 644 "$HY2_CONFIG_FILE"
 }
@@ -3638,18 +3723,22 @@ EOF
 hy2_create_service() {
     cat > "$HY2_SERVICE_FILE" <<EOF
 [Unit]
-Description=Hysteria 2 Server - HTTP Conexión
-After=network.target network-online.target
+Description=Hysteria 2 Server (BBR Pro) - HTTP Conexión
+After=network.target network-online.target smartdns.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
+Environment=HYSTERIA_LOG_LEVEL=warn
 WorkingDirectory=${HY2_INSTALL_DIR}
 ExecStart=${HY2_BINARY_PATH} server -c ${HY2_CONFIG_FILE}
 Restart=always
 RestartSec=3s
-LimitNOFILE=1048576
+OOMScoreAdjust=-800
+Nice=-5
+LimitNOFILE=524288
+MemoryMax=1536M
 
 [Install]
 WantedBy=multi-user.target
@@ -4440,102 +4529,278 @@ print(r['username'] + '|' + r['password'] + '|' + r['label'] + '|' + r['license_
     esac
 }
 
-editar_usuario() {
+# ─────────────────────────────────────────────────────────────────────────────
+#  SELECTOR INTERACTIVO DE USUARIOS (POR NÚMERO DE LISTADO O BÚSQUEDA DE NOMBRE)
+# ─────────────────────────────────────────────────────────────────────────────
+# Llena el array global PICKED_USERS con 1 o más usuarios seleccionados.
+# Uso: pick_user_interactive "TÍTULO" "single|multi"
+pick_user_interactive() {
+    local title="$1"
+    local mode="${2:-single}"
+    PICKED_USERS=()
+
+    local -a u_names=()
+    local -a u_lines=()
+    local raw_list
+    raw_list=$($SSHPLUS_PY - << 'PYLIST' 2>/dev/null
+import subprocess, sys
+sys.path.append("/opt/ssh-cris")
+try:
+    import crisdev_db
+    crisdev_db.sync_from_system()
+    users = crisdev_db.list_users()
+except Exception:
+    users = []
+
+# Contar sesiones activas reales por usuario (sshd + dropbear)
+online_map = {}
+try:
+    out = subprocess.check_output(["ps", "-eo", "user:32,comm"], text=True, stderr=subprocess.DEVNULL)
+    for ln in out.splitlines()[1:]:
+        parts = ln.split()
+        if len(parts) >= 2 and parts[1] in ("sshd", "dropbear") and parts[0] not in ("root", "sshd", "nobody"):
+            online_map[parts[0]] = online_map.get(parts[0], 0) + 1
+except Exception:
+    pass
+
+# Fallback si crisdev_db no devolvió usuarios
+if not users:
+    try:
+        with open("/etc/passwd", "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                p = ln.strip().split(":")
+                if len(p) >= 3 and p[2].isdigit() and int(p[2]) >= 1000 and p[0] != "nobody":
+                    users.append({"username": p[0], "limit_connections": 1, "expiration_date": "N/A", "days_remaining": 0, "status": "active"})
+    except Exception:
+        pass
+
+for u in users:
+    uname = str(u.get("username", "")).strip()
+    if not uname:
+        continue
+    onl = online_map.get(uname, u.get("active_sessions", 0))
+    lim = u.get("limit_connections", 1)
+    venc = str(u.get("expiration_date") or "N/A")[:10]
+    rem = u.get("days_remaining", 0)
+    st = u.get("status", "active")
+    print(f"{uname}|{onl}|{lim}|{venc}|{rem}|{st}")
+PYLIST
+)
+
+    while IFS= read -r row; do
+        [[ -z "$row" ]] && continue
+        u_lines+=("$row")
+        u_names+=("${row%%|*}")
+    done <<< "$raw_list"
+
     clear
     msg_bar
-    echo -e "${C_TITLE}       ✏️ EDITAR / RENOVAR CUENTA DE USUARIO ⚡${NC}"
+    echo -e "${C_TITLE}  ${title}${NC}"
     msg_bar
-    echo -ne " ${C_TEXT}Nombre de usuario a modificar: ${C_NUM}"
-    read -r username
-    username=$(echo "$username" | tr -d ' ')
-    [[ -z "$username" ]] && return
 
-    # Consultar usuario en SQLite
-    local u_info; u_info=$($SSHPLUS_PY -c "import sys, json; sys.path.append('/opt/ssh-cris'); import crisdev_db; u = crisdev_db.get_user('$username'); print(json.dumps(u) if u else '')" 2>/dev/null)
-    if [[ -z "$u_info" ]]; then
-        echo -e "\n${C_ERR}[x] El usuario '$username' no existe.${NC}"
-        pause; return
+    if [[ ${#u_names[@]} -eq 0 ]]; then
+        echo -e "  ${C_WARN}No hay usuarios registrados en el servidor.${NC}"
+        msg_bar
+        pause
+        return 1
     fi
 
-    local cur_venc; cur_venc=$(echo "$u_info" | jq -r .expiration_date 2>/dev/null || echo "N/A")
-    local cur_dias; cur_dias=$(echo "$u_info" | jq -r .days_remaining 2>/dev/null || echo "0")
-    local cur_lim; cur_lim=$(echo "$u_info" | jq -r .limit_connections 2>/dev/null || echo "1")
-    local cur_hwid; cur_hwid=$(echo "$u_info" | jq -r .hwid 2>/dev/null)
-    [[ "$cur_hwid" == "null" || -z "$cur_hwid" ]] && cur_hwid="Sin candado"
+    printf " ${C_TEXT}%-5s %-18s %-8s %-11s %-7s %s${NC}\n" "#" "USUARIO" "CONEX" "VENCE" "RESTA" "ESTADO"
+    msg_bar
+    local idx=1
+    for row in "${u_lines[@]}"; do
+        IFS='|' read -r un onl lim venc rem st <<< "$row"
+        local badge
+        if [[ "$st" == "locked" ]]; then
+            badge="\033[1;33m🔒 BLOQ\033[0m"
+        elif [[ "$st" == "expired" || "$rem" -lt 0 ]]; then
+            badge="\033[1;31m🔴 VENC\033[0m"
+        elif [[ "$onl" -gt 0 ]]; then
+            badge="\033[1;32m🟢 ONLINE\033[0m"
+        else
+            badge="\033[0;37m⚪ OFF\033[0m"
+        fi
+        printf " ${C_BRACKET}[${C_NUM}%-2d${C_BRACKET}]${NC}  ${C_TEXT}%-18s${NC} ${C_ARROW}%-8s${NC} ${C_SUB}%-11s${NC} ${C_NUM}%-7s${NC} %b\n" \
+            "$idx" "${un:0:18}" "${onl}/${lim}" "$venc" "${rem}d" "$badge"
+        idx=$((idx + 1))
+    done
+    msg_bar
+    if [[ "$mode" == "multi" ]]; then
+        echo -e " ${C_SUB}Tip: ingresa # del listado (ej: 1 o varios: 1 3 5), o nombre/parte del nombre.${NC}"
+    else
+        echo -e " ${C_SUB}Tip: ingresa # del listado (ej: 1), o escribe el nombre (o parte del nombre).${NC}"
+    fi
+    echo -e " ${C_SUB}Escribe 0 o presiona Enter para cancelar.${NC}"
+    msg_bar
+    echo -ne " ${C_ARROW}Selección: ${C_NUM}"
+    read -r raw_sel
+    raw_sel=$(echo "$raw_sel" | tr ',' ' ' | xargs 2>/dev/null || echo "$raw_sel")
+    [[ -z "$raw_sel" || "$raw_sel" == "0" ]] && return 1
 
-    echo ""
-    echo -e " ${C_TEXT}👤 Usuario        :${NC} ${C_NUM}$username${NC}"
-    echo -e " ${C_TEXT}📅 Vence          :${NC} ${C_NUM}$cur_venc ($cur_dias días restantes)${NC}"
-    echo -e " ${C_TEXT}🔢 Límite Conexión:${NC} ${C_NUM}$cur_lim dispositivo(s)${NC}"
-    echo -e " ${C_TEXT}📱 HWID Vinculado :${NC} ${C_ARROW}$cur_hwid${NC}"
-    msg_bar
-    echo -e "  ${C_BRACKET}[${C_NUM}1${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}📅 RENOVAR VIGENCIA${NC}         ${C_SUB}(Fijar nueva duración desde hoy)${NC}"
-    echo -e "  ${C_BRACKET}[${C_NUM}2${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}➕ AGREGAR DÍAS EXTRA${NC}       ${C_SUB}(Sumar +N días a la fecha actual)${NC}"
-    echo -e "  ${C_BRACKET}[${C_NUM}3${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}➖ QUITAR DÍAS${NC}              ${C_SUB}(Restar -N días a la fecha actual)${NC}"
-    echo -e "  ${C_BRACKET}[${C_NUM}4${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}🔢 CAMBIAR LÍMITE${NC}           ${C_SUB}(Modificar máximo de conexiones)${NC}"
-    echo -e "  ${C_BRACKET}[${C_NUM}5${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}🔑 CAMBIAR CONTRASEÑA${NC}       ${C_SUB}(Actualizar contraseña del usuario)${NC}"
-    echo -e "  ${C_BRACKET}[${C_NUM}6${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}📱 RESETEAR / LIBERAR HWID${NC}  ${C_SUB}(Permitir vincular nuevo teléfono)${NC}"
-    msg_bar
-    echo -e "  ${C_BRACKET}[${C_NUM}0${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_BG_EXIT} [ REGRESAR ] ${NC}"
-    msg_bar
-    echo -ne " ${C_ARROW}Seleccione acción [0-6]: ${NC}"
-    read -r ed_opt
+    local token
+    for token in $raw_sel; do
+        if [[ "$token" =~ ^[0-9]+$ ]]; then
+            if (( token >= 1 && token <= ${#u_names[@]} )); then
+                PICKED_USERS+=("${u_names[$((token - 1))]}")
+            else
+                echo -e " ${C_ERR}[x] Número fuera de rango: $token${NC}"
+            fi
+        else
+            # 1) Coincidencia exacta (case-insensitive)
+            local exact=""
+            local -a partial=()
+            local u_item
+            for u_item in "${u_names[@]}"; do
+                if [[ "${u_item,,}" == "${token,,}" ]]; then
+                    exact="$u_item"
+                    break
+                elif [[ "${u_item,,}" == *"${token,,}"* ]]; then
+                    partial+=("$u_item")
+                fi
+            done
+            if [[ -n "$exact" ]]; then
+                PICKED_USERS+=("$exact")
+            elif [[ ${#partial[@]} -eq 1 ]]; then
+                PICKED_USERS+=("${partial[0]}")
+            elif [[ ${#partial[@]} -gt 1 ]]; then
+                echo -e "\n ${C_WARN}Varias coincidencias para '${token}':${NC}"
+                local pi=1
+                for pu in "${partial[@]}"; do
+                    echo -e "  ${C_BRACKET}[${C_NUM}${pi}${C_BRACKET}]${NC} ${C_TEXT}${pu}${NC}"
+                    pi=$((pi + 1))
+                done
+                echo -ne " ${C_ARROW}Elige número [1-${#partial[@]}] (0=cancelar): ${C_NUM}"
+                read -r p_sel
+                if [[ "$p_sel" =~ ^[0-9]+$ ]] && (( p_sel >= 1 && p_sel <= ${#partial[@]} )); then
+                    PICKED_USERS+=("${partial[$((p_sel - 1))]}")
+                fi
+            else
+                echo -e " ${C_ERR}[x] No se encontró ningún usuario que coincida con '${token}'.${NC}"
+            fi
+        fi
+        [[ "$mode" == "single" && ${#PICKED_USERS[@]} -ge 1 ]] && break
+    done
 
-    case "$ed_opt" in
-        1)
-            echo -ne "\n${C_TEXT}Nuevos días de duración desde hoy (ej: 30): ${C_NUM}"
-            read -r r_days
-            [[ ! "$r_days" =~ ^[0-9]+$ ]] && r_days=30
-            $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.renew_user('$username', days=$r_days)" 2>/dev/null || true
-            local new_exp; new_exp=$(date -d "+$r_days days" "+%Y-%m-%d" 2>/dev/null || date "+%Y-%m-%d")
-            chage -E "$new_exp" "$username" 2>/dev/null || true
-            echo -e "\n${C_OK}[✔] Usuario '$username' renovado con éxito por $r_days días!${NC}"
-            pause
-            ;;
-        2)
-            echo -ne "\n${C_TEXT}Cantidad de días a SUMAR (ej: 15): ${C_NUM}"
-            read -r a_days
-            [[ ! "$a_days" =~ ^[0-9]+$ ]] && a_days=15
-            $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.add_days_user('$username', $a_days)" 2>/dev/null || true
-            echo -e "\n${C_OK}[✔] Se sumaron +$a_days días a '$username'!${NC}"
-            pause
-            ;;
-        3)
-            echo -ne "\n${C_TEXT}Cantidad de días a RESTAR (ej: 5): ${C_NUM}"
-            read -r s_days
-            [[ ! "$s_days" =~ ^[0-9]+$ ]] && s_days=5
-            $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.subtract_days_user('$username', $s_days)" 2>/dev/null || true
-            echo -e "\n${C_OK}[✔] Se restaron -$s_days días a '$username'!${NC}"
-            pause
-            ;;
-        4)
-            echo -ne "\n${C_TEXT}Nuevo límite de conexiones (ej: 1, 2, 3): ${C_NUM}"
-            read -r n_lim
-            [[ ! "$n_lim" =~ ^[0-9]+$ ]] && n_lim=1
-            $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.change_limit_user('$username', $n_lim)" 2>/dev/null || true
-            sed -i "/^$username /d" /root/usuarios.db 2>/dev/null || true
-            echo "$username $n_lim" >> /root/usuarios.db
-            echo -e "\n${C_OK}[✔] Límite de '$username' actualizado a $n_lim conexión(es)!${NC}"
-            pause
-            ;;
-        5)
-            echo -ne "\n${C_TEXT}Nueva contraseña: ${C_NUM}"
-            read -r n_pass
-            [[ -z "$n_pass" ]] && return
-            echo "$username:$n_pass" | chpasswd
-            mkdir -p /etc/SSHPlus/senha
-            echo "$n_pass" > "/etc/SSHPlus/senha/$username"
-            $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.change_password_user('$username', '$n_pass')" 2>/dev/null || true
-            echo -e "\n${C_OK}[✔] Contraseña de '$username' actualizada exitosamente!${NC}"
-            pause
-            ;;
-        6)
-            $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.reset_hwid('$username')" 2>/dev/null || true
-            echo -e "\n${C_OK}[✔] Candado HWID liberado. El usuario podrá vincular su nuevo teléfono al conectar.${NC}"
-            pause
-            ;;
-        *) return ;;
-    esac
+    if [[ ${#PICKED_USERS[@]} -eq 0 ]]; then
+        pause
+        return 1
+    fi
+    return 0
+}
+
+editar_usuario() {
+    pick_user_interactive "✏️ EDITAR / RENOVAR CUENTA DE USUARIO ⚡" "single" || return
+    local username="${PICKED_USERS[0]}"
+
+    while true; do
+        clear
+        msg_bar
+        echo -e "${C_TITLE}       ✏️ EDITAR / RENOVAR CUENTA DE USUARIO ⚡${NC}"
+        msg_bar
+
+        # Consultar usuario en SQLite (refrescado en cada vuelta)
+        local u_info; u_info=$($SSHPLUS_PY -c "import sys, json; sys.path.append('/opt/ssh-cris'); import crisdev_db; u = crisdev_db.get_user('$username'); print(json.dumps(u) if u else '')" 2>/dev/null)
+        if [[ -z "$u_info" ]]; then
+            echo -e "\n${C_ERR}[x] El usuario '$username' no existe en la base de datos.${NC}"
+            pause; return
+        fi
+
+        local cur_venc; cur_venc=$(echo "$u_info" | jq -r .expiration_date 2>/dev/null || echo "N/A")
+        local cur_dias; cur_dias=$(echo "$u_info" | jq -r .days_remaining 2>/dev/null || echo "0")
+        local cur_lim; cur_lim=$(echo "$u_info" | jq -r .limit_connections 2>/dev/null || echo "1")
+        local cur_hwid; cur_hwid=$(echo "$u_info" | jq -r .hwid 2>/dev/null)
+        local cur_st; cur_st=$(echo "$u_info" | jq -r .status 2>/dev/null || echo "active")
+        [[ "$cur_hwid" == "null" || -z "$cur_hwid" ]] && cur_hwid="Sin candado"
+
+        echo -e " ${C_TEXT}👤 Usuario        :${NC} ${C_NUM}$username${NC} (${cur_st^^})"
+        echo -e " ${C_TEXT}📅 Vence          :${NC} ${C_NUM}$cur_venc ($cur_dias días restantes)${NC}"
+        echo -e " ${C_TEXT}🔢 Límite Conexión:${NC} ${C_NUM}$cur_lim dispositivo(s)${NC}"
+        echo -e " ${C_TEXT}📱 HWID Vinculado :${NC} ${C_ARROW}$cur_hwid${NC}"
+        msg_bar
+        echo -e "  ${C_BRACKET}[${C_NUM}1${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}📅 RENOVAR VIGENCIA${NC}         ${C_SUB}(Fijar nueva duración desde hoy)${NC}"
+        echo -e "  ${C_BRACKET}[${C_NUM}2${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}➕ AGREGAR DÍAS EXTRA${NC}       ${C_SUB}(Sumar +N días a la fecha actual)${NC}"
+        echo -e "  ${C_BRACKET}[${C_NUM}3${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}➖ QUITAR DÍAS${NC}              ${C_SUB}(Restar -N días a la fecha actual)${NC}"
+        echo -e "  ${C_BRACKET}[${C_NUM}4${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}🔢 CAMBIAR LÍMITE${NC}           ${C_SUB}(Modificar máximo de conexiones)${NC}"
+        echo -e "  ${C_BRACKET}[${C_NUM}5${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}🔑 CAMBIAR CONTRASEÑA${NC}       ${C_SUB}(Actualizar contraseña SSH + UDP)${NC}"
+        echo -e "  ${C_BRACKET}[${C_NUM}6${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}📱 RESETEAR / LIBERAR HWID${NC}  ${C_SUB}(Permitir vincular nuevo teléfono)${NC}"
+        echo -e "  ${C_BRACKET}[${C_NUM}7${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_TEXT}🔒 BLOQUEAR / REACTIVAR${NC}     ${C_SUB}(Alternar estado de la cuenta)${NC}"
+        msg_bar
+        echo -e "  ${C_BRACKET}[${C_NUM}0${C_BRACKET}]${NC} ${C_ARROW}➮${NC} ${C_BG_EXIT} [ REGRESAR ] ${NC}"
+        msg_bar
+        echo -ne " ${C_ARROW}Seleccione acción [0-7]: ${NC}"
+        read -r ed_opt
+
+        case "$ed_opt" in
+            1)
+                echo -ne "\n${C_TEXT}Nuevos días de duración desde hoy (ej: 30): ${C_NUM}"
+                read -r r_days
+                [[ ! "$r_days" =~ ^[0-9]+$ ]] && r_days=30
+                $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.renew_user('$username', days=$r_days)" 2>/dev/null || true
+                local new_exp; new_exp=$(date -d "+$r_days days" "+%Y-%m-%d" 2>/dev/null || date "+%Y-%m-%d")
+                chage -E "$new_exp" "$username" 2>/dev/null || true
+                echo -e "\n${C_OK}[✔] Usuario '$username' renovado con éxito por $r_days días!${NC}"
+                sleep 1
+                ;;
+            2)
+                echo -ne "\n${C_TEXT}Cantidad de días a SUMAR (ej: 15): ${C_NUM}"
+                read -r a_days
+                [[ ! "$a_days" =~ ^[0-9]+$ ]] && a_days=15
+                $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.add_days_user('$username', $a_days)" 2>/dev/null || true
+                echo -e "\n${C_OK}[✔] Se sumaron +$a_days días a '$username'!${NC}"
+                sleep 1
+                ;;
+            3)
+                echo -ne "\n${C_TEXT}Cantidad de días a RESTAR (ej: 5): ${C_NUM}"
+                read -r s_days
+                [[ ! "$s_days" =~ ^[0-9]+$ ]] && s_days=5
+                $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.subtract_days_user('$username', $s_days)" 2>/dev/null || true
+                echo -e "\n${C_OK}[✔] Se restaron -$s_days días a '$username'!${NC}"
+                sleep 1
+                ;;
+            4)
+                echo -ne "\n${C_TEXT}Nuevo límite de conexiones (ej: 1, 2, 3): ${C_NUM}"
+                read -r n_lim
+                [[ ! "$n_lim" =~ ^[0-9]+$ ]] && n_lim=1
+                $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.change_limit_user('$username', $n_lim)" 2>/dev/null || true
+                sed -i "/^$username /d" /root/usuarios.db 2>/dev/null || true
+                echo "$username $n_lim" >> /root/usuarios.db
+                echo -e "\n${C_OK}[✔] Límite de '$username' actualizado a $n_lim conexión(es)!${NC}"
+                sleep 1
+                ;;
+            5)
+                echo -ne "\n${C_TEXT}Nueva contraseña: ${C_NUM}"
+                read -r n_pass
+                [[ -z "$n_pass" ]] && continue
+                echo "$username:$n_pass" | chpasswd
+                mkdir -p /etc/SSHPlus/senha
+                echo "$n_pass" > "/etc/SSHPlus/senha/$username"
+                $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.change_password_user('$username', '$n_pass')" 2>/dev/null || true
+                hyst_sync_users >/dev/null 2>&1 || true
+                echo -e "\n${C_OK}[✔] Contraseña de '$username' actualizada exitosamente!${NC}"
+                sleep 1
+                ;;
+            6)
+                $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.reset_hwid('$username')" 2>/dev/null || true
+                echo -e "\n${C_OK}[✔] Candado HWID liberado. El usuario podrá vincular su nuevo teléfono al conectar.${NC}"
+                sleep 1
+                ;;
+            7)
+                if [[ "$cur_st" == "locked" ]]; then
+                    usermod -U "$username" 2>/dev/null || true
+                    $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.set_user_status('$username', 'active')" 2>/dev/null || true
+                    echo -e "\n${C_OK}[✔] Cuenta '$username' reactivada.${NC}"
+                else
+                    pkill -u "$username" 2>/dev/null || true
+                    usermod -L "$username" 2>/dev/null || true
+                    $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.set_user_status('$username', 'locked')" 2>/dev/null || true
+                    echo -e "\n${C_WARN}[✔] Cuenta '$username' bloqueada y sesiones cerradas.${NC}"
+                fi
+                sleep 1
+                ;;
+            0|"") return ;;
+            *) ;;
+        esac
+    done
 }
 
 listar_usuarios() {
@@ -4670,20 +4935,115 @@ for r in rows:
 }
 
 monitor_conexiones() {
-    clear
-    msg_bar
-    echo -e "${C_TITLE}             🟢 MONITOR DE CONECTADOS EN TIEMPO REAL ⚡${NC}"
-    msg_bar
-    printf " ${C_TEXT}%-16s %-12s %-8s %-18s %s${NC}\n" "USUARIO" "PROTOCOLO" "PID" "IP CLIENTE" "CONEXIÓN"
-    msg_bar
+    while true; do
+        clear
+        msg_bar
+        echo -e "${C_TITLE}             🟢 MONITOR DE CONECTADOS EN TIEMPO REAL ⚡${NC}"
+        msg_bar
 
-    # Leer sesiones activas de OpenSSH y Dropbear
-    ps -eo user,comm,pid 2>/dev/null | grep -E 'sshd|dropbear' | grep -v 'root' | while read -r u comm pid; do
-        [[ -z "$u" || "$u" == "sshd" || "$u" == "nobody" ]] && continue
-        printf " ${C_NUM}%-16s${NC} ${C_TEXT}%-12s${NC} ${C_SUB}%-8s${NC} ${C_ARROW}%-18s${NC} ${C_OK}● ACTIVA${NC}\n" "$u" "$comm" "$pid" "Conectado"
+        local -a online_users=()
+        local mon_out
+        mon_out=$($SSHPLUS_PY - << 'PYMON' 2>/dev/null
+import subprocess, sys
+sys.path.append("/opt/ssh-cris")
+db_map = {}
+total_reg = 0
+try:
+    import crisdev_db
+    for u in crisdev_db.list_users():
+        db_map[u["username"]] = u
+        total_reg += 1
+except Exception:
+    pass
+
+# Leer procesos SSH y Dropbear con tiempo activo
+sess = {}
+try:
+    out = subprocess.check_output(["ps", "-eo", "user:32,comm,etime"], text=True, stderr=subprocess.DEVNULL)
+    for ln in out.splitlines()[1:]:
+        parts = ln.split()
+        if len(parts) < 3:
+            continue
+        u, comm, etime = parts[0], parts[1], parts[2]
+        if comm not in ("sshd", "dropbear") or u in ("root", "sshd", "nobody"):
+            continue
+        if u not in sess:
+            sess[u] = {"count": 0, "protos": set(), "etime": etime}
+        sess[u]["count"] += 1
+        sess[u]["protos"].add("SSH" if comm == "sshd" else "DROPBEAR")
+except Exception:
+    pass
+
+tot_sess = sum(v["count"] for v in sess.values())
+print(f"SUMMARY|{total_reg}|{len(sess)}|{tot_sess}")
+for u, info in sorted(sess.items(), key=lambda x: (-x[1]["count"], x[0])):
+    meta = db_map.get(u, {})
+    lim = meta.get("limit_connections", 1)
+    rem = meta.get("days_remaining", "-")
+    protos = "+".join(sorted(info["protos"]))
+    print(f"USER|{u}|{info['count']}|{lim}|{protos}|{info['etime']}|{rem}")
+PYMON
+)
+
+        local s_reg=0 s_onl=0 s_tot=0
+        while IFS='|' read -r kind a b c d e f; do
+            if [[ "$kind" == "SUMMARY" ]]; then
+                s_reg="$a"; s_onl="$b"; s_tot="$c"
+            fi
+        done <<< "$mon_out"
+
+        echo -e " ${C_TEXT}Registrados:${NC} ${C_NUM}${s_reg}${NC}   ${C_TEXT}Usuarios ONLINE:${NC} ${C_OK}${s_onl}${NC}   ${C_TEXT}Sesiones activas:${NC} ${C_ARROW}${s_tot}${NC}"
+        msg_bar
+        printf " ${C_TEXT}%-5s %-16s %-10s %-11s %-12s %-7s %s${NC}\n" "#" "USUARIO" "ONLINE/LIM" "PROTOCOLO" "TIEMPO" "RESTA" "ESTADO"
+        msg_bar
+
+        local idx=1
+        while IFS='|' read -r kind u cnt lim proto etime rem; do
+            [[ "$kind" != "USER" ]] && continue
+            online_users+=("$u")
+            local ratio_col="${C_OK}"
+            local badge="\033[1;32m● ONLINE\033[0m"
+            if [[ "$lim" =~ ^[0-9]+$ && "$cnt" -gt "$lim" ]]; then
+                ratio_col="${C_ERR}"
+                badge="\033[1;31m⚠ EXCEDE\033[0m"
+            fi
+            printf " ${C_BRACKET}[${C_NUM}%-2d${C_BRACKET}]${NC}  ${C_NUM}%-16s${NC} ${ratio_col}%-10s${NC} ${C_TEXT}%-11s${NC} ${C_SUB}%-12s${NC} ${C_ARROW}%-7s${NC} %b\n" \
+                "$idx" "${u:0:16}" "${cnt}/${lim}" "$proto" "$etime" "${rem}d" "$badge"
+            idx=$((idx + 1))
+        done <<< "$mon_out"
+
+        if [[ ${#online_users[@]} -eq 0 ]]; then
+            echo -e "  ${C_WARN}No hay usuarios conectados en este momento.${NC}"
+        fi
+
+        msg_bar
+        echo -e "  ${C_BRACKET}[${C_NUM}R${C_BRACKET}]${NC} ${C_TEXT}Refrescar${NC}   ${C_BRACKET}[${C_NUM}K${C_BRACKET}]${NC} ${C_TEXT}Desconectar usuario (# o nombre)${NC}   ${C_BRACKET}[${C_NUM}0${C_BRACKET}]${NC} ${C_TEXT}Regresar${NC}"
+        msg_bar
+        echo -ne " ${C_ARROW}Opción [R/K/0]: ${C_NUM}"
+        read -r m_opt
+        case "${m_opt,,}" in
+            0|"") return ;;
+            r) continue ;;
+            k)
+                echo -ne " ${C_TEXT}Número del listado o nombre de usuario a desconectar: ${C_NUM}"
+                read -r k_sel
+                k_sel=$(echo "$k_sel" | tr -d ' ')
+                [[ -z "$k_sel" || "$k_sel" == "0" ]] && continue
+                local k_user=""
+                if [[ "$k_sel" =~ ^[0-9]+$ ]] && (( k_sel >= 1 && k_sel <= ${#online_users[@]} )); then
+                    k_user="${online_users[$((k_sel - 1))]}"
+                else
+                    k_user="$k_sel"
+                fi
+                if [[ -n "$k_user" && "$k_user" != "root" ]]; then
+                    pkill -u "$k_user" 2>/dev/null || true
+                    echo -e " ${C_OK}[✔] Sesiones de '${k_user}' desconectadas.${NC}"
+                    sleep 1
+                fi
+                ;;
+            *) continue ;;
+        esac
     done
-    msg_bar
-    pause
 }
 
 buscar_usuario() {
@@ -4715,16 +5075,10 @@ except Exception as e:
 }
 
 bloquear_usuario() {
-    clear
-    msg_bar
-    echo -e "${C_TITLE}          🔒 BLOQUEAR / REACTIVAR USUARIO MANUALMENTE ⚡${NC}"
-    msg_bar
-    echo -ne " ${C_TEXT}Nombre de usuario: ${C_NUM}"
-    read -r username
-    username=$(echo "$username" | tr -d ' ')
-    [[ -z "$username" ]] && return
+    pick_user_interactive "🔒 BLOQUEAR / REACTIVAR USUARIO ⚡" "single" || return
+    local username="${PICKED_USERS[0]}"
 
-    echo -ne " ${C_TEXT}Acción: [1] Bloquear cuenta  [2] Reactivar cuenta: ${C_NUM}"
+    echo -ne "\n ${C_TEXT}Usuario '${username}' → [1] Bloquear cuenta  [2] Reactivar cuenta: ${C_NUM}"
     read -r b_act
 
     if [[ "$b_act" == "1" ]]; then
@@ -4741,26 +5095,30 @@ bloquear_usuario() {
 }
 
 eliminar_usuario() {
-    clear
-    msg_bar
-    echo -e "${C_TITLE}                   🗑️ ELIMINAR USUARIO ⚡${NC}"
-    msg_bar
-    echo -ne " ${C_TEXT}Nombre de usuario a eliminar: ${C_NUM}"
-    read -r username
-    username=$(echo "$username" | tr -d ' ')
-    [[ -z "$username" ]] && return
+    pick_user_interactive "🗑️ ELIMINAR USUARIO(S) (POR # O NOMBRE) ⚡" "multi" || return
 
-    pkill -u "$username" 2>/dev/null || true
-    userdel -f "$username" 2>/dev/null || true
-    rm -f "/etc/SSHPlus/senha/$username" 2>/dev/null || true
-    sed -i "/^$username /d" /root/usuarios.db 2>/dev/null || true
-    sed -i "/^$username:/d" "$USER_DATABASE" 2>/dev/null || true
+    echo ""
+    echo -e " ${C_WARN}Se eliminará(n) el/los siguiente(s) usuario(s): ${C_NUM}${PICKED_USERS[*]}${NC}"
+    echo -ne " ${C_TEXT}¿Confirmar eliminación? [s/N]: ${C_NUM}"
+    read -r confirm_del
+    if [[ "${confirm_del,,}" != "s" && "${confirm_del,,}" != "y" ]]; then
+        echo -e "\n ${C_SUB}Eliminación cancelada.${NC}"
+        sleep 1
+        return
+    fi
 
-    # Eliminar en SQLite WAL
-    $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.delete_user('$username')" 2>/dev/null || true
+    local username
+    for username in "${PICKED_USERS[@]}"; do
+        [[ -z "$username" || "$username" == "root" ]] && continue
+        pkill -u "$username" 2>/dev/null || true
+        userdel -rf "$username" 2>/dev/null || userdel -f "$username" 2>/dev/null || true
+        rm -f "/etc/SSHPlus/senha/$username" 2>/dev/null || true
+        sed -i "/^$username /d" /root/usuarios.db 2>/dev/null || true
+        sed -i "/^$username:/d" "$USER_DATABASE" 2>/dev/null || true
+        $SSHPLUS_PY -c "import sys; sys.path.append('/opt/ssh-cris'); import crisdev_db; crisdev_db.delete_user('$username')" 2>/dev/null || true
+        echo -e " ${C_OK}[✔] Usuario '${username}' eliminado del sistema y de la base de datos.${NC}"
+    done
     hyst_sync_users >/dev/null 2>&1 || true
-
-    echo -e "\n${C_OK}[✔] Usuario '$username' eliminado con éxito del sistema y de la base de datos!${NC}"
     pause
 }
 
@@ -5480,6 +5838,8 @@ WorkingDirectory=/opt/ssh-cris
 ExecStart=/usr/bin/python3 /opt/ssh-cris/crisdev_checkuser.py
 Restart=always
 RestartSec=3
+LimitNOFILE=16384
+MemoryMax=256M
 StandardOutput=null
 StandardError=journal
 

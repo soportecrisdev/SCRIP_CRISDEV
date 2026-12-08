@@ -67,6 +67,10 @@ static char g_bind_addr[64]     = "0.0.0.0";
 static int  g_listen_port       = 80;
 static char g_target_host[128]  = "127.0.0.1";
 static int  g_target_port       = 22;
+static char g_bhttp_host[128]   = "127.0.0.1";
+static int  g_bhttp_port        = 0;
+static char g_pt_host[128]      = "127.0.0.1";
+static int  g_pt_port           = 0;
 static char g_http_status[16]   = "auto";
 static char g_banner_msg[256]   = "";
 static char g_pass[128]         = "";
@@ -306,6 +310,7 @@ struct conn {
     int          client_eof;
     int          backend_eof;
     int          closed;
+    char         target_host[128];
     int          target_port;
     uint32_t     c_events;
     uint32_t     b_events;
@@ -651,7 +656,8 @@ static int start_backend_connect(conn_t *c) {
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)c->target_port);
-    if (inet_pton(AF_INET, g_target_host, &sa.sin_addr) != 1) {
+    const char *thost = c->target_host[0] ? c->target_host : g_target_host;
+    if (inet_pton(AF_INET, thost, &sa.sin_addr) != 1) {
         inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
     }
 
@@ -759,6 +765,46 @@ static void handle_handshake_read(conn_t *c) {
         uint8_t *hb = buf_ptr(&c->hdr);
         size_t hlen = buf_avail(&c->hdr);
 
+        /* BHTTP (BHP1/BHP2) binary passthrough:
+         * Frames always start with mode byte 0x00..0x05 + 16B SID + 8B seq + 4B len (29B header).
+         * Standard HTTP payloads and SSH-2.0- banners never start with bytes 0x00..0x05.
+         */
+        if (g_bhttp_port > 0 && hlen >= 1 && hb[0] <= 0x05) {
+            if (hlen < 29) {
+                continue;
+            }
+            uint32_t bhp_len = ((uint32_t)hb[25] << 24) |
+                               ((uint32_t)hb[26] << 16) |
+                               ((uint32_t)hb[27] << 8)  |
+                               (uint32_t)hb[28];
+            if (bhp_len <= (1u << 20)) {
+                c->ws_mode = 0;
+                c->ssh_started = 1;
+                c->banner_split_done = 1;
+                snprintf(c->target_host, sizeof(c->target_host), "%s", g_bhttp_host);
+                c->target_port = g_bhttp_port;
+                c->resp_len = 0;
+                if (start_backend_connect(c) < 0) {
+                    conn_schedule_close(c);
+                }
+                return;
+            }
+        }
+
+        /* Optional transparent passthrough for all non-BHTTP traffic (e.g. ws-epro local backend) */
+        if (g_pt_port > 0) {
+            c->ws_mode = 0;
+            c->ssh_started = 1;
+            c->banner_split_done = 1;
+            snprintf(c->target_host, sizeof(c->target_host), "%s", g_pt_host);
+            c->target_port = g_pt_port;
+            c->resp_len = 0;
+            if (start_backend_connect(c) < 0) {
+                conn_schedule_close(c);
+            }
+            return;
+        }
+
         /* Direct SSH client (no HTTP payload) */
         if (hlen >= 4 && memcmp(hb, "SSH-", 4) == 0) {
             c->ws_mode = 0;
@@ -863,19 +909,20 @@ static void handle_handshake_read(conn_t *c) {
         c->target_port = parse_local_port(real_host);
 
         /*
-         * CRITICAL FIX (P80-01):
-         * - Only enable RFC 6455 binary framing when BOTH Sec-WebSocket-Key AND
-         *   Sec-WebSocket-Version are present (genuine RFC 6455 WS client).
-         * - Standard VPN SSH-WS payloads (Cloudflare, CloudFront, HTTP Conexion,
-         *   HTTP Custom, DarkTunnel, HTTP Injector) send Upgrade: websocket
-         *   WITHOUT Sec-WebSocket-Key and speak RAW SSH immediately after 101!
+         * CRITICAL FIX (P80-01 / Claro Zonas & CDN SSH-WS):
+         * Android VPN SSH-WS payloads (Claro Zonas, Chrome Stealth WS, Cloudflare CDN)
+         * often include Sec-WebSocket-Key + Sec-WebSocket-Version: 13 so DPI/CDN proxies
+         * accept the HTTP 101 Switching Protocols upgrade, and immediately afterwards
+         * Trilead/SSH2 speaks RAW TCP SSH (SSH-2.0-...), NOT masked RFC 6455 frames.
+         * Wrapping SSH-2.0- in 0x82 binary WS frames breaks those clients identically
+         * to what wsproxy.py avoids. Keep c->ws_mode = 0 (raw SSH passthrough after 101).
          */
         int has_ws_key = (ws_key[0] != '\0');
         int has_ws_ver = (ws_ver[0] != '\0');
         int is_ws_upgrade = (strcasestr(upgrade_val, "websocket") != NULL ||
                              strcasestr(conn_val, "upgrade") != NULL ||
                              has_ws_key);
-        c->ws_mode = (has_ws_key && has_ws_ver) ? 1 : 0;
+        c->ws_mode = 0;
 
         int force_101 = (strcmp(g_http_status, "101") == 0);
         int is_auto   = (strcmp(g_http_status, "auto") == 0);
@@ -1196,6 +1243,7 @@ static void handle_accept(void) {
         c->cfd = cfd;
         c->bfd = -1;
         c->state = ST_HANDSHAKE;
+        snprintf(c->target_host, sizeof(c->target_host), "%s", g_target_host);
         c->target_port = g_target_port;
         c->created_ms = now_ms();
         c->last_active_ms = c->created_ms;
@@ -1259,63 +1307,69 @@ static void raise_nofile_limit(void) {
     }
 }
 
-static void parse_target(const char *arg) {
+static void parse_host_port(const char *arg, char *host_out, size_t host_sz, int *port_out) {
     const char *colon = strrchr(arg, ':');
     if (colon) {
         size_t hlen = (size_t)(colon - arg);
-        if (hlen > 0 && hlen < sizeof(g_target_host)) {
-            memcpy(g_target_host, arg, hlen);
-            g_target_host[hlen] = '\0';
+        if (hlen > 0 && hlen < host_sz) {
+            memcpy(host_out, arg, hlen);
+            host_out[hlen] = '\0';
         }
         int p = atoi(colon + 1);
-        if (p >= 1 && p <= 65535) g_target_port = p;
+        if (p >= 1 && p <= 65535) *port_out = p;
     } else {
         int p = atoi(arg);
         if (p >= 1 && p <= 65535) {
-            g_target_port = p;
+            *port_out = p;
         } else if (arg[0]) {
-            snprintf(g_target_host, sizeof(g_target_host), "%s", arg);
+            snprintf(host_out, host_sz, "%s", arg);
         }
     }
-    if (strcmp(g_target_host, "0.0.0.0") == 0 || strcmp(g_target_host, "localhost") == 0) {
-        strcpy(g_target_host, "127.0.0.1");
+    if (strcmp(host_out, "0.0.0.0") == 0 || strcmp(host_out, "localhost") == 0) {
+        snprintf(host_out, host_sz, "127.0.0.1");
     }
 }
 
 static void usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [options] [port]\n"
-            "  -b, --bind <ip>         Bind address (default: 0.0.0.0)\n"
-            "  -p, --port <port>       Listen port (default: 80)\n"
-            "  -t, --target <ip:port>  Backend target (default: 127.0.0.1:22)\n"
-            "  -s, --status <code>     HTTP status code (default: 101)\n"
-            "  -m, --msg <text>        Optional X-Message banner\n"
-            "  -k, --pass <secret>     Optional X-Pass secret\n"
-            "  -i, --idle <seconds>    Idle timeout in seconds (default: 300)\n"
-            "  -c, --max-conns <n>     Max concurrent tunnels (default: 16384)\n",
+            "  -b, --bind <ip>               Bind address (default: 0.0.0.0)\n"
+            "  -p, --port <port>             Listen port (default: 80)\n"
+            "  -t, --target <ip:port>        Backend target (default: 127.0.0.1:22)\n"
+            "  -B, --bhttp-target <ip:port>  BHTTP (BHP1) passthrough target (default: off)\n"
+            "  -P, --passthrough-target <hp> Non-BHTTP transparent backend target (default: off)\n"
+            "  -s, --status <code>           HTTP status code (default: 101)\n"
+            "  -m, --msg <text>              Optional X-Message banner\n"
+            "  -k, --pass <secret>           Optional X-Pass secret\n"
+            "  -i, --idle <seconds>          Idle timeout in seconds (default: 300)\n"
+            "  -c, --max-conns <n>           Max concurrent tunnels (default: 16384)\n",
             prog);
 }
 
 int main(int argc, char **argv) {
     static struct option long_opts[] = {
-        {"bind",      required_argument, 0, 'b'},
-        {"port",      required_argument, 0, 'p'},
-        {"target",    required_argument, 0, 't'},
-        {"status",    required_argument, 0, 's'},
-        {"msg",       required_argument, 0, 'm'},
-        {"pass",      required_argument, 0, 'k'},
-        {"idle",      required_argument, 0, 'i'},
-        {"max-conns", required_argument, 0, 'c'},
-        {"help",      no_argument,       0, 'h'},
+        {"bind",               required_argument, 0, 'b'},
+        {"port",               required_argument, 0, 'p'},
+        {"target",             required_argument, 0, 't'},
+        {"bhttp-target",       required_argument, 0, 'B'},
+        {"passthrough-target", required_argument, 0, 'P'},
+        {"status",             required_argument, 0, 's'},
+        {"msg",                required_argument, 0, 'm'},
+        {"pass",               required_argument, 0, 'k'},
+        {"idle",               required_argument, 0, 'i'},
+        {"max-conns",          required_argument, 0, 'c'},
+        {"help",               no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "b:p:t:s:m:k:i:c:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "b:p:t:B:P:s:m:k:i:c:h", long_opts, NULL)) != -1) {
         switch (opt) {
             case 'b': snprintf(g_bind_addr, sizeof(g_bind_addr), "%s", optarg); break;
             case 'p': g_listen_port = atoi(optarg); break;
-            case 't': parse_target(optarg); break;
+            case 't': parse_host_port(optarg, g_target_host, sizeof(g_target_host), &g_target_port); break;
+            case 'B': parse_host_port(optarg, g_bhttp_host, sizeof(g_bhttp_host), &g_bhttp_port); break;
+            case 'P': parse_host_port(optarg, g_pt_host, sizeof(g_pt_host), &g_pt_port); break;
             case 's': snprintf(g_http_status, sizeof(g_http_status), "%s", optarg); break;
             case 'm': snprintf(g_banner_msg, sizeof(g_banner_msg), "%s", optarg); break;
             case 'k': snprintf(g_pass, sizeof(g_pass), "%s", optarg); break;
@@ -1401,8 +1455,9 @@ int main(int argc, char **argv) {
     }
 
     fprintf(stderr,
-            "[wsproxy-c %s] Listening on %s:%d -> %s:%d (status=%s, idle=%lus, max_conns=%d)\n",
+            "[wsproxy-c %s] Listening on %s:%d -> %s:%d (bhttp=%s:%d, pt=%s:%d, status=%s, idle=%lus, max_conns=%d)\n",
             WSPROXY_VERSION, g_bind_addr, g_listen_port, g_target_host, g_target_port,
+            g_bhttp_host, g_bhttp_port, g_pt_host, g_pt_port,
             g_http_status, (unsigned long)(g_idle_ms / 1000ULL), g_max_conns);
     fflush(stderr);
 

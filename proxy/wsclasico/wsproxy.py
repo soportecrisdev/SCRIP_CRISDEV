@@ -123,11 +123,14 @@ class TunnelSession:
 
 class EpollWsProxy:
     def __init__(self, bind_ip="0.0.0.0", port=80, target_host="127.0.0.1",
-                 target_port=22, status="auto", banner="", custom_headers=""):
+                 target_port=22, status="auto", banner="", custom_headers="",
+                 bhttp_host="127.0.0.1", bhttp_port=0):
         self.bind_ip = bind_ip
         self.port = int(port)
         self.target_host = target_host
         self.target_port = int(target_port)
+        self.bhttp_host = bhttp_host
+        self.bhttp_port = int(bhttp_port or 0)
         self.status_mode = str(status).strip().lower()
         self.banner = banner.strip() if banner else ""
         self.custom_headers = self._normalize_headers(custom_headers)
@@ -239,13 +242,13 @@ class EpollWsProxy:
             pass
         return None
 
-    def _connect_target(self, session, override_port=None):
+    def _connect_target(self, session, override_port=None, override_host=None):
         try:
             target_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             target_sock.setblocking(False)
             tune_socket_stability(target_sock, is_client=False)
             try:
-                target_sock.connect((self.target_host, override_port or self.target_port))
+                target_sock.connect((override_host or self.target_host, override_port or self.target_port))
             except (BlockingIOError, InterruptedError):
                 pass
             session.target_sock = target_sock
@@ -257,6 +260,30 @@ class EpollWsProxy:
             return False
 
     def _process_handshake(self, session, raw_bytes):
+        # 0. BHTTP (BHP1/BHP2) passthrough directo sin alterar tramas binarias
+        if self.bhttp_port > 0 and (session.hs_buf or (raw_bytes and raw_bytes[0] <= 5)):
+            peek = bytes(session.hs_buf) + raw_bytes
+            if peek and peek[0] <= 5:
+                if len(peek) < 29:
+                    session.hs_buf.extend(raw_bytes)
+                    return
+                bhp_len = int.from_bytes(peek[25:29], "big")
+                if bhp_len <= (1 << 20):
+                    session.hs_buf.clear()
+                    session.banner_split_done = True
+                    session.is_v2ray = True
+                    if not self._connect_target(
+                        session,
+                        override_port=self.bhttp_port,
+                        override_host=self.bhttp_host,
+                    ):
+                        self._close_session(session)
+                        return
+                    session.c2t_buf.extend(peek)
+                    self._flush_c2t(session)
+                    session.state = TunnelSession.STATE_STREAMING
+                    return
+
         # 1. Detección de conexión SSH pura directa sin payload HTTP
         if raw_bytes.startswith(b"SSH-2.0-") or raw_bytes.startswith(b"SSH-1."):
             if not self._connect_target(session):
@@ -602,6 +629,7 @@ def main():
     parser.add_argument("-b", "--bind", default="0.0.0.0", help="IP de escucha")
     parser.add_argument("-p", "--port", type=str, default=None, help="Puerto de escucha")
     parser.add_argument("-t", "--target", default="127.0.0.1:22", help="Backend host:port")
+    parser.add_argument("-B", "--bhttp-target", default="", help="BHTTP (BHP1) passthrough host:port")
     parser.add_argument("-s", "--status", type=str, default="auto", help="Modo HTTP (auto, 101 o 200)")
     parser.add_argument("-m", "--banner", default="", help="Minibanner HTML o texto")
     parser.add_argument("-H", "--headers", default="", help="Encabezados HTTP extra")
@@ -620,6 +648,16 @@ def main():
         t_host = "127.0.0.1"
         t_port = parse_num(target_str, 22)
 
+    bhttp_host = "127.0.0.1"
+    bhttp_port = 0
+    if args.bhttp_target:
+        if ":" in args.bhttp_target:
+            bh, bp = args.bhttp_target.rsplit(":", 1)
+            bhttp_host = bh or "127.0.0.1"
+            bhttp_port = parse_num(bp, 0)
+        else:
+            bhttp_port = parse_num(args.bhttp_target, 0)
+
     proxy = EpollWsProxy(
         bind_ip=args.bind,
         port=listen_port,
@@ -627,7 +665,9 @@ def main():
         target_port=t_port,
         status=http_status,
         banner=args.banner,
-        custom_headers=args.headers
+        custom_headers=args.headers,
+        bhttp_host=bhttp_host,
+        bhttp_port=bhttp_port,
     )
 
     def _handle_sig(_signum, _frame):

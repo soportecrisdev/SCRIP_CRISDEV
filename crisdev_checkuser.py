@@ -38,6 +38,10 @@ ip_request_history = {}
 def is_rate_limited(client_ip):
     now = time.time()
     with rate_limit_lock:
+        if len(ip_request_history) > 2000:
+            stale = [ip for ip, ts_list in ip_request_history.items() if not ts_list or (now - ts_list[-1] >= 60)]
+            for ip in stale:
+                ip_request_history.pop(ip, None)
         timestamps = ip_request_history.get(client_ip, [])
         # Filtrar timestamps de los últimos 60 segundos
         timestamps = [ts for ts in timestamps if now - ts < 60]
@@ -51,9 +55,11 @@ def is_rate_limited(client_ip):
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
 class CheckUserHandler(BaseHTTPRequestHandler):
     server_version = "CRISDEV-CheckUser/2.0"
+    timeout = 10
 
     def _send_json(self, data, status_code=200):
         try:
@@ -162,9 +168,12 @@ class CheckUserHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
 
-        # Leer body JSON
+        # Leer body JSON (con límite de 64 KB anti-OOM)
         try:
             length = int(self.headers.get("Content-Length", 0))
+            if length < 0 or length > 65536:
+                self._send_json({"error": "payload_too_large"}, 413)
+                return
             raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
             body_json = json.loads(raw_body)
         except Exception:

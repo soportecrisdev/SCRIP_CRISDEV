@@ -226,7 +226,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-/etc/bhttp/config
-ExecStart=/usr/local/bin/bhttp-server --listen ${BHTTP_LISTEN_LIST} --backend 127.0.0.1:${DEFAULT_SSH_PORT} --session-ttl 180 --max-sessions 4096 --max-per-ip 256 --poll-wait-ms 800 --max-requests-per-conn 2048
+ExecStart=/usr/local/bin/bhttp-server --listen ${BHTTP_LISTEN_LIST} --backend 127.0.0.1:${DEFAULT_SSH_PORT} --session-ttl 180 --max-sessions 4096 --max-per-ip 4096 --poll-wait-ms 800 --max-requests-per-conn 2048
 Restart=always
 RestartSec=1
 LimitNOFILE=524288
