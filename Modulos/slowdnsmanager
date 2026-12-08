@@ -20,6 +20,15 @@ SLOW_LOG="/var/log/slowdns.log"
 SLOW_PORT_DEFAULT="5300"
 SLOW_TRAFFIC_DEFAULT="22"
 SLOW_DOMAIN_DEFAULT=""
+FLASH_DIR="/etc/flashdns"
+FLASH_CONF="${FLASH_DIR}/flashdns.conf"
+FLASH_TOML="${FLASH_DIR}/server_config.toml"
+FLASH_KEY_FILE="${FLASH_DIR}/encrypt_key.txt"
+FLASH_DOMAINS_FILE="${FLASH_DIR}/domains.txt"
+FLASH_SERVICE="/etc/systemd/system/flashdns-master.service"
+DEMUX_SERVICE="/etc/systemd/system/dns-demux.service"
+FASTDNS_SCRIPT="/usr/local/bin/install_fastdns"
+REPO_RAW="https://raw.githubusercontent.com/soportecrisdev/SCRIP_CRISDEV/main"
 
 slow_line() {
 	echo -e "${CYAN}============================================================${NC}"
@@ -114,12 +123,89 @@ slow_download_bin() {
 	chmod +x "$SLOW_BIN"
 }
 
+slow_sync_flash_key() {
+	if [[ -f "$SLOW_PUB" && -d "$FLASH_DIR" ]]; then
+		local pub_hex key32
+		pub_hex="$(tr -d ' \n\r' < "$SLOW_PUB")"
+		key32="${pub_hex:0:32}"
+		if [[ -n "$key32" ]]; then
+			printf '%s' "$key32" > "$FLASH_KEY_FILE"
+			chmod 600 "$FLASH_KEY_FILE" 2>/dev/null || true
+		fi
+	fi
+}
+
+slow_sync_flash_domain() {
+	local dom="${1:-}" fdom=""
+	[[ -z "$dom" ]] && return 0
+	dom="${dom,,}"
+	dom="${dom// /}"
+	while [[ "$dom" == *. ]]; do dom="${dom%.}"; done
+	[[ "$dom" == f.* ]] && fdom="$dom" || fdom="f.${dom}"
+
+	if [[ -f "$FLASH_TOML" ]]; then
+		sed -i "s|^DOMAIN = .*|DOMAIN = [\"${fdom}\"]|" "$FLASH_TOML" 2>/dev/null || true
+		echo "$fdom" > "$FLASH_DOMAINS_FILE" 2>/dev/null || true
+	fi
+	if [[ -f "$DEMUX_SERVICE" ]]; then
+		sed -i "s|-flash-domains [^ ]*|-flash-domains ${fdom}|" "$DEMUX_SERVICE" 2>/dev/null || true
+		systemctl daemon-reload >/dev/null 2>&1 || true
+	fi
+}
+
+slow_ensure_fastdns_script() {
+	if [[ -x "$FASTDNS_SCRIPT" ]]; then
+		return 0
+	fi
+	if [[ -x "/bin/install_fastdns" ]]; then
+		FASTDNS_SCRIPT="/bin/install_fastdns"
+		return 0
+	fi
+	if [[ -x "/opt/ssh-cris/install_fastdns.sh" ]]; then
+		cp -f /opt/ssh-cris/install_fastdns.sh "$FASTDNS_SCRIPT" 2>/dev/null || true
+		chmod +x "$FASTDNS_SCRIPT" 2>/dev/null || true
+		[[ -x "$FASTDNS_SCRIPT" ]] && return 0
+	fi
+	echo -e "${YELLOW}[*] Descargando gestor FlashDNS (install_fastdns.sh)...${NC}"
+	curl -fsSL --retry 3 --connect-timeout 8 "${REPO_RAW}/install_fastdns.sh" -o "$FASTDNS_SCRIPT" 2>/dev/null || \
+	wget -q -T 8 "${REPO_RAW}/install_fastdns.sh" -O "$FASTDNS_SCRIPT" 2>/dev/null || true
+	chmod +x "$FASTDNS_SCRIPT" 2>/dev/null || true
+	[[ -s "$FASTDNS_SCRIPT" && -x "$FASTDNS_SCRIPT" ]]
+}
+
+slow_enable_flashdns() {
+	local mode="${1:-dual}"
+	slow_load_conf
+	slow_ensure_fastdns_script || {
+		echo -e "${RED}No se pudo obtener install_fastdns.sh.${NC}"
+		slow_pause
+		return 1
+	}
+	local ns="${SLOW_DOMAIN:-}"
+	if [[ -z "$ns" && -f "${SLOW_DIR}/ns.txt" ]]; then
+		ns="$(cat "${SLOW_DIR}/ns.txt" 2>/dev/null)"
+	fi
+	if [[ -z "$ns" ]]; then
+		echo -ne "${DARK_GREEN}DOMINIO NS DELEGADO (ej. dns.tudominio.com):${NC} "
+		read -r ns
+	fi
+	if [[ -z "$ns" ]]; then
+		echo -e "${RED}Dominio NS requerido para habilitar FlashDNS.${NC}"
+		slow_pause
+		return 1
+	fi
+	local ssh_p="${SLOW_TRAFFIC:-22}"
+	bash "$FASTDNS_SCRIPT" --ns "$ns" --ssh-port "$ssh_p" --mode "$mode" --proto SOCKS5 --auto
+	slow_pause
+}
+
 slow_generate_keys() {
 	mkdir -p "$SLOW_DIR"
 	[[ -x "$SLOW_BIN" ]] || slow_download_bin || return 1
 	"$SLOW_BIN" -gen-key -privkey-file "$SLOW_KEY" -pubkey-file "$SLOW_PUB" >/dev/null 2>&1
 	[[ -f "$SLOW_KEY" ]] && chmod 600 "$SLOW_KEY" 2>/dev/null || true
 	[[ -f "$SLOW_PUB" ]] && chmod 644 "$SLOW_PUB" 2>/dev/null || true
+	slow_sync_flash_key
 	[[ -f "$SLOW_KEY" && -f "$SLOW_PUB" ]]
 }
 
@@ -161,26 +247,43 @@ slow_write_iptables_helper() {
 	mkdir -p "$SLOW_DIR"
 	cat > "$SLOW_IPTABLES" <<EOF
 #!/bin/bash
-ACTION="\$1"
+ACTION="\${1:-apply}"
+CALLER="\${2:-slow}"
 PORT="${SLOW_PORT:-$SLOW_PORT_DEFAULT}"
 REDIR="${SLOW_REDIRECT:-53}"
 
 clear_rules() {
-	iptables -D INPUT -p udp --dport "\$REDIR" -j ACCEPT >/dev/null 2>&1 || true
-	iptables -D INPUT -p udp --dport "\$PORT" -j ACCEPT >/dev/null 2>&1 || true
-	while iptables -t nat -C PREROUTING -p udp -m udp --dport "\$REDIR" -j REDIRECT --to-ports "\$PORT" >/dev/null 2>&1; do
-		iptables -t nat -D PREROUTING -p udp -m udp --dport "\$REDIR" -j REDIRECT --to-ports "\$PORT" >/dev/null 2>&1 || break
-	done
-	while iptables -t nat -C PREROUTING -p udp --dport "\$REDIR" -j REDIRECT --to-ports "\$PORT" >/dev/null 2>&1; do
-		iptables -t nat -D PREROUTING -p udp --dport "\$REDIR" -j REDIRECT --to-ports "\$PORT" >/dev/null 2>&1 || break
+	if [[ "\$CALLER" == "slow" ]] && (systemctl is-active --quiet dns-demux 2>/dev/null || systemctl is-enabled --quiet dns-demux 2>/dev/null); then
+		return 0
+	fi
+	local p
+	for p in "\$PORT" 5300 5302 5355; do
+		while iptables -t nat -C PREROUTING -p udp -m udp --dport "\$REDIR" -j REDIRECT --to-ports "\$p" >/dev/null 2>&1; do
+			iptables -t nat -D PREROUTING -p udp -m udp --dport "\$REDIR" -j REDIRECT --to-ports "\$p" >/dev/null 2>&1 || break
+		done
+		while iptables -t nat -C PREROUTING -p udp --dport "\$REDIR" -j REDIRECT --to-ports "\$p" >/dev/null 2>&1; do
+			iptables -t nat -D PREROUTING -p udp --dport "\$REDIR" -j REDIRECT --to-ports "\$p" >/dev/null 2>&1 || break
+		done
 	done
 }
 
 apply_rules() {
-	clear_rules
-	iptables -I INPUT 1 -p udp --dport "\$REDIR" -j ACCEPT >/dev/null 2>&1 || true
-	iptables -I INPUT 1 -p udp --dport "\$PORT" -j ACCEPT >/dev/null 2>&1 || true
-	iptables -t nat -I PREROUTING 1 -p udp -m udp --dport "\$REDIR" -j REDIRECT --to-ports "\$PORT" >/dev/null 2>&1 || true
+	local target="\$PORT"
+	if systemctl is-active --quiet dns-demux 2>/dev/null || systemctl is-enabled --quiet dns-demux 2>/dev/null; then
+		target="5355"
+	fi
+	local p
+	for p in "\$PORT" 5300 5302 5355; do
+		while iptables -t nat -C PREROUTING -p udp -m udp --dport "\$REDIR" -j REDIRECT --to-ports "\$p" >/dev/null 2>&1; do
+			iptables -t nat -D PREROUTING -p udp -m udp --dport "\$REDIR" -j REDIRECT --to-ports "\$p" >/dev/null 2>&1 || break
+		done
+		while iptables -t nat -C PREROUTING -p udp --dport "\$REDIR" -j REDIRECT --to-ports "\$p" >/dev/null 2>&1; do
+			iptables -t nat -D PREROUTING -p udp --dport "\$REDIR" -j REDIRECT --to-ports "\$p" >/dev/null 2>&1 || break
+		done
+	done
+	iptables -C INPUT -p udp --dport "\$REDIR" -j ACCEPT >/dev/null 2>&1 || iptables -I INPUT 1 -p udp --dport "\$REDIR" -j ACCEPT >/dev/null 2>&1 || true
+	iptables -C INPUT -p udp --dport "\$target" -j ACCEPT >/dev/null 2>&1 || iptables -I INPUT 1 -p udp --dport "\$target" -j ACCEPT >/dev/null 2>&1 || true
+	iptables -t nat -I PREROUTING 1 -p udp -m udp --dport "\$REDIR" -j REDIRECT --to-ports "\$target" >/dev/null 2>&1 || true
 }
 
 case "\$ACTION" in
@@ -201,9 +304,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=${SLOW_IPTABLES} apply
+ExecStartPre=-${SLOW_IPTABLES} apply slow
 ExecStart=${SLOW_BIN} -udp :${SLOW_PORT} -privkey-file ${SLOW_KEY} ${SLOW_DOMAIN} 127.0.0.1:${SLOW_TRAFFIC}
-ExecStopPost=${SLOW_IPTABLES} clear
+ExecStopPost=-${SLOW_IPTABLES} clear slow
 Restart=always
 RestartSec=3
 LimitNOFILE=infinity
@@ -245,6 +348,12 @@ slow_restart() {
 	slow_apply_redirect
 	systemctl enable slowdns >/dev/null 2>&1 || true
 	systemctl restart slowdns >/dev/null 2>&1 || true
+	if systemctl is-enabled --quiet flashdns-master 2>/dev/null || systemctl is-active --quiet flashdns-master 2>/dev/null; then
+		systemctl restart flashdns-master >/dev/null 2>&1 || true
+	fi
+	if systemctl is-enabled --quiet dns-demux 2>/dev/null || systemctl is-active --quiet dns-demux 2>/dev/null; then
+		systemctl restart dns-demux >/dev/null 2>&1 || true
+	fi
 }
 
 slow_check_connection() {
@@ -257,15 +366,27 @@ slow_check_connection() {
 		echo -e "${RED}SERVICIO SLOWDNS NO ESTA ACTIVO.${NC}"
 		journalctl -u slowdns -n 12 --no-pager 2>/dev/null
 	fi
-	if ss -ulnp 2>/dev/null | grep -q ":${SLOW_PORT} "; then
-		echo -e "${GREEN}PUERTO UDP ${SLOW_PORT} EN ESCUCHA.${NC}"
+	if systemctl is-active --quiet flashdns-master 2>/dev/null; then
+		echo -e "${GREEN}SERVICIO FLASHDNS (MasterDnsVPN :5302) ACTIVO.${NC}"
+	elif [[ -f "$FLASH_SERVICE" ]]; then
+		echo -e "${RED}SERVICIO FLASHDNS NO ESTA ACTIVO.${NC}"
+	fi
+	if systemctl is-active --quiet dns-demux 2>/dev/null; then
+		echo -e "${GREEN}SERVICIO DNS-DEMUX (:5355) ACTIVO.${NC}"
+	elif [[ -f "$DEMUX_SERVICE" ]]; then
+		echo -e "${RED}SERVICIO DNS-DEMUX NO ESTA ACTIVO.${NC}"
+	fi
+	if ss -ulnp 2>/dev/null | grep -qE ":(${SLOW_PORT}|5355|5302)\b"; then
+		echo -e "${GREEN}PUERTOS UDP EN ESCUCHA:${NC} $(ss -ulnp 2>/dev/null | grep -oE ':(5300|5302|5355)\b' | sort -u | xargs)"
 	else
 		echo -e "${RED}PUERTO UDP ${SLOW_PORT} NO APARECE EN ESCUCHA.${NC}"
 	fi
-	if iptables -t nat -S PREROUTING 2>/dev/null | grep -Eq -- "--dport ${SLOW_REDIRECT:-53} .*--to-ports ${SLOW_PORT}"; then
-		echo -e "${GREEN}REDIRECCION UDP ${SLOW_REDIRECT:-53} > ${SLOW_PORT} ACTIVA.${NC}"
+	if iptables -t nat -S PREROUTING 2>/dev/null | grep -Eq -- "--dport ${SLOW_REDIRECT:-53} .*--to-ports (5355|${SLOW_PORT})"; then
+		local r_port
+		r_port="$(iptables -t nat -S PREROUTING 2>/dev/null | grep -oE -- "--dport ${SLOW_REDIRECT:-53} .*--to-ports [0-9]+" | head -1 | grep -oE '[0-9]+$')"
+		echo -e "${GREEN}REDIRECCION UDP ${SLOW_REDIRECT:-53} > ${r_port} ACTIVA.${NC}"
 	else
-		echo -e "${RED}NO SE ENCONTRO REDIRECCION UDP ${SLOW_REDIRECT:-53} > ${SLOW_PORT}.${NC}"
+		echo -e "${RED}NO SE ENCONTRO REDIRECCION UDP ${SLOW_REDIRECT:-53}.${NC}"
 	fi
 	if command -v dig >/dev/null 2>&1 && [[ -n "$SLOW_DOMAIN" ]]; then
 		local dns_ns dns_a dns_ns_a my_ip
@@ -482,6 +603,7 @@ slow_custom_keys() {
 	echo "$pub" > "$SLOW_PUB"
 	chmod 600 "$SLOW_KEY"
 	chmod 644 "$SLOW_PUB"
+	slow_sync_flash_key
 	slow_restart
 	echo -e "${GREEN}Claves actualizadas.${NC}"
 	slow_pause
@@ -500,7 +622,9 @@ slow_change_domain() {
 	slow_load_conf
 	echo -ne "${DARK_GREEN}DOMINIO NS:${NC} "; read -r SLOW_DOMAIN
 	[[ -z "$SLOW_DOMAIN" ]] && return
+	echo "$SLOW_DOMAIN" > "${SLOW_DIR}/ns.txt" 2>/dev/null || true
 	slow_save_conf
+	slow_sync_flash_domain "$SLOW_DOMAIN"
 	slow_restart
 }
 
@@ -543,13 +667,17 @@ slow_uninstall() {
 	systemctl disable slowdns >/dev/null 2>&1 || true
 	rm -f "$SLOW_SERVICE"
 	systemctl daemon-reload >/dev/null 2>&1 || true
-	iptables -D INPUT -p udp --dport "${SLOW_REDIRECT:-53}" -j ACCEPT >/dev/null 2>&1 || true
+	if ! systemctl is-active --quiet dns-demux 2>/dev/null; then
+		iptables -D INPUT -p udp --dport "${SLOW_REDIRECT:-53}" -j ACCEPT >/dev/null 2>&1 || true
+		slow_clean_redirects iptables
+		if command -v ip6tables >/dev/null 2>&1; then
+			ip6tables -D INPUT -p udp --dport "${SLOW_REDIRECT:-53}" -j ACCEPT >/dev/null 2>&1 || true
+			slow_clean_redirects ip6tables
+		fi
+	fi
 	iptables -D INPUT -p udp --dport "$SLOW_PORT" -j ACCEPT >/dev/null 2>&1 || true
-	slow_clean_redirects iptables
 	if command -v ip6tables >/dev/null 2>&1; then
-		ip6tables -D INPUT -p udp --dport "${SLOW_REDIRECT:-53}" -j ACCEPT >/dev/null 2>&1 || true
 		ip6tables -D INPUT -p udp --dport "$SLOW_PORT" -j ACCEPT >/dev/null 2>&1 || true
-		slow_clean_redirects ip6tables
 	fi
 	rm -rf "$SLOW_DIR" "$SLOW_LOG"
 	echo -e "${GREEN}SlowDNS desinstalado.${NC}"
@@ -559,7 +687,9 @@ slow_uninstall() {
 slow_summary() {
 	slow_load_conf
 	echo -e "${DARK_GREEN}PORT:${NC} ${GREEN}${SLOW_PORT}${NC}"
-	echo -e "${DARK_GREEN}REDIRECT:${NC} ${GREEN}${SLOW_REDIRECT:-53} > ${SLOW_PORT}${NC}"
+	local redir_dst="${SLOW_PORT}"
+	systemctl is-active --quiet dns-demux 2>/dev/null && redir_dst="5355 (dns-demux)"
+	echo -e "${DARK_GREEN}REDIRECT:${NC} ${GREEN}${SLOW_REDIRECT:-53} > ${redir_dst}${NC}"
 	echo -e "${DARK_GREEN}TRAFIC PORT:${NC} ${GREEN}${SLOW_TRAFFIC}${NC}"
 	echo -e "${DARK_GREEN}NS DOMAIN:${NC} ${GREEN}${SLOW_DOMAIN}${NC}"
 	if [[ -f "$SLOW_PUB" ]]; then
@@ -567,6 +697,9 @@ slow_summary() {
 	else
 		echo -e "${DARK_GREEN}CLAVE PUB:${NC} ${WHITE}N/A${NC}"
 	fi
+	local flash_st="${RED}[OFF]${NC}"
+	systemctl is-active --quiet flashdns-master 2>/dev/null && systemctl is-active --quiet dns-demux 2>/dev/null && flash_st="${GREEN}[ON]${NC}"
+	echo -e "${DARK_GREEN}FLASHDNS :${NC} ${flash_st} ${WHITE}($(cat "$FLASH_DOMAINS_FILE" 2>/dev/null || echo "f.${SLOW_DOMAIN:-sin-config}"))${NC}"
 }
 
 slow_config_menu() {
@@ -595,40 +728,53 @@ slow_config_menu() {
 
 while true; do
 	clear
-	if [[ ! -f "$SLOW_CONF" ]]; then
+	if [[ ! -f "$SLOW_CONF" && ! -f "$FLASH_CONF" ]]; then
 		slow_line
-		echo -e "${CYAN}                         SLOWDNS${NC}"
+		echo -e "${CYAN}                   SLOWDNS & FLASHDNS${NC}"
 		slow_line
-		slow_opt "1" "INSTALAR SLOWDNS"
+		slow_opt "1" "INSTALAR SLOWDNS + FLASHDNS DUAL (RECOMENDADO)"
+		slow_opt "2" "INSTALAR SOLO FLASHDNS (MasterDnsVPN + dns-demux)"
+		slow_opt "3" "INSTALAR SOLO SLOWDNS (DNSTT CLASICO)"
 		slow_line
 		slow_opt "0" "Volver"
 	else
-		slow_title "SLOWDNS"
+		slow_title "SLOWDNS & FLASHDNS"
 		slow_summary
 		slow_line
 		slow_opt "1" "CONFIGURACION DE SLOWDNS"
 		slow_opt "2" "ESTADO DEL SERVICIO"
-		slow_opt "3" "REINICIAR SERVICIO"
-		slow_opt "4" "INICIAR/PARAR SERVICIO" "$(slow_status_text)"
-		slow_opt "5" "DIAGNOSTICO SLOWDNS"
+		slow_opt "3" "REINICIAR SERVICIOS DNS"
+		slow_opt "4" "INICIAR/PARAR SLOWDNS" "$(slow_status_text)"
+		slow_opt "5" "DIAGNOSTICO SLOWDNS / FLASHDNS"
 		slow_opt "6" "LOG SLOWDNS EN TIEMPO REAL"
-		slow_opt "7" "REINSTALAR"
+		slow_opt "7" "REINSTALAR SLOWDNS"
 		slow_opt "8" "DESINSTALAR SLOWDNS"
+		slow_opt "9" "HABILITAR / GESTIONAR FLASHDNS (MasterDnsVPN)"
 		slow_line
 		slow_opt "0" "Volver"
 	fi
 	slow_line
 	echo -ne "${CYAN}Opcion:${NC} "
 	read -r opt
-	case "$opt" in
-		1) [[ -f "$SLOW_CONF" ]] && slow_config_menu || slow_configure ;;
-		2) [[ -f "$SLOW_CONF" ]] && slow_service_status ;;
-		3) [[ -f "$SLOW_CONF" ]] && slow_restart && echo -e "${GREEN}Servicio reiniciado.${NC}" && slow_pause ;;
-		4) [[ -f "$SLOW_CONF" ]] && slow_toggle ;;
-		5) [[ -f "$SLOW_CONF" ]] && slow_diagnostics ;;
-		6) [[ -f "$SLOW_CONF" ]] && slow_logs_live ;;
-		7) [[ -f "$SLOW_CONF" ]] && slow_download_bin && slow_configure ;;
-		8) [[ -f "$SLOW_CONF" ]] && slow_uninstall ;;
-		0) connection; exit ;;
-	esac
+	if [[ ! -f "$SLOW_CONF" && ! -f "$FLASH_CONF" ]]; then
+		case "$opt" in
+			1) slow_enable_flashdns "dual" ;;
+			2) slow_enable_flashdns "flash" ;;
+			3) slow_configure ;;
+			0) exit 0 ;;
+		esac
+	else
+		case "$opt" in
+			1) slow_config_menu ;;
+			2) slow_service_status ;;
+			3) slow_restart && echo -e "${GREEN}Servicios DNS reiniciados.${NC}" && slow_pause ;;
+			4) slow_toggle ;;
+			5) slow_diagnostics ;;
+			6) slow_logs_live ;;
+			7) slow_download_bin && slow_configure ;;
+			8) slow_uninstall ;;
+			9) slow_ensure_fastdns_script && bash "$FASTDNS_SCRIPT" || slow_pause ;;
+			0) exit 0 ;;
+		esac
+	fi
 done

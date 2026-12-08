@@ -1647,6 +1647,10 @@ slow_setup() {
         slowdnsmanager
         return
     fi
+    if [[ -x /usr/local/bin/install_fastdns || -x /bin/install_fastdns ]]; then
+        install_fastdns
+        return
+    fi
     while true; do
         clear
         echo -e "${SSHPLUS_CYAN}============================================================${SCOLOR}"
@@ -4004,13 +4008,16 @@ menu_protocolos() {
         local sqd_p
         sqd_p=$(get_proc_ports 'squid')
 
-        # 11. SlowDNS
-        local is_slow_active=0 _slow_pt=""
+        # 11. SlowDNS & FlashDNS
+        local is_slow_active=0 _slow_pt="" is_flash_active=0
         if systemctl is-active --quiet slowdns 2>/dev/null || pgrep -x dnstt-server >/dev/null 2>&1 || pgrep -f 'dnstt-server' >/dev/null 2>&1; then
             is_slow_active=1
             _slow_pt="53"
             [[ -f /etc/slowdns/slowdns.conf ]] && _slow_pt="$(grep '^SLOW_PORT=' /etc/slowdns/slowdns.conf 2>/dev/null | head -1 | cut -d= -f2 | tr -d '"')"
             [[ -z "$_slow_pt" ]] && _slow_pt="53"
+        fi
+        if systemctl is-active --quiet flashdns-master 2>/dev/null || pgrep -x masterdnsvpn-server >/dev/null 2>&1; then
+            is_flash_active=1
         fi
 
         # 12. Chisel
@@ -4078,6 +4085,7 @@ menu_protocolos() {
         fi
         [[ -n "$_hcr_pts" ]] && active_services+=("🔌 HCR Relay            ➔ Puerto(s): ${C_NUM}${_hcr_pts}${NC} ${C_SUB}(TCP)${NC}")
         [[ $is_slow_active -eq 1 ]] && active_services+=("🔌 SlowDNS (DNSTT)      ➔ Puerto(s): ${C_NUM}${_slow_pt}${NC} ${C_SUB}(UDP:53)${NC}")
+        [[ $is_flash_active -eq 1 ]] && active_services+=("⚡ FlashDNS (MasterDNS) ➔ Puerto(s): ${C_NUM}5355→5302${NC} ${C_SUB}(UDP:53 SOCKS5)${NC}")
         [[ $is_bad_active -eq 1 ]] && active_services+=("🔌 BadVPN UDPGW         ➔ Puerto(s): ${C_NUM}${_bad_p}${NC} ${C_SUB}(UDP/Calls 7300)${NC}")
         [[ -n "$sqd_p" ]] && active_services+=("🔌 Squid Proxy          ➔ Puerto(s): ${C_NUM}${sqd_p}${NC} ${C_SUB}(TCP)${NC}")
         [[ $is_chisel_active -eq 1 ]] && active_services+=("🔌 Chisel Tunnel        ➔ Puerto(s): ${C_NUM}${_ch_pt}${NC} ${C_SUB}(TCP)${NC}")
@@ -4110,7 +4118,7 @@ menu_protocolos() {
             v2_title="${v2_engine}"
         fi
 
-        [[ $is_slow_active -eq 1 ]] && sts_slow="\033[1;32m●\033[0m" || sts_slow="\033[1;31m○\033[0m"
+        [[ $is_slow_active -eq 1 || $is_flash_active -eq 1 ]] && sts_slow="\033[1;32m●\033[0m" || sts_slow="\033[1;31m○\033[0m"
         [[ $is_hyst_active -eq 1 ]] && sts_hyst="\033[1;32m●\033[0m" || sts_hyst="\033[1;31m○\033[0m"
         [[ $is_hy2_active -eq 1 ]] && sts_hy2="\033[1;32m●\033[0m" || sts_hy2="\033[1;31m○\033[0m"
         pgrep -f 'trojan' >/dev/null 2>&1 && sts_trojan="\033[1;32m●\033[0m" || sts_trojan="\033[1;31m○\033[0m"
@@ -4133,7 +4141,7 @@ menu_protocolos() {
         printf "  ${C_BRACKET}[${C_NUM}03${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b    ${C_BRACKET}[${C_NUM}13${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b\n" "SSL TUNNEL" "$sts_ssl" "SSLH MULTIPLEX" "$sts_sslh"
         printf "  ${C_BRACKET}[${C_NUM}04${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b    ${C_BRACKET}[${C_NUM}14${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b\n" "DROPBEAR" "$sts_drop" "SQUID PROXY" "$sts_squid"
         printf "  ${C_BRACKET}[${C_NUM}05${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b    ${C_BRACKET}[${C_NUM}15${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b\n" "$v2_title" "$sts_v2ray" "CHISEL" "$sts_chisel"
-        printf "  ${C_BRACKET}[${C_NUM}06${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b    ${C_BRACKET}[${C_NUM}16${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b\n" "SLOWDNS (DNSTT)" "$sts_slow" "BHTTP (BHP1/TLS)" "$sts_bhttp"
+        printf "  ${C_BRACKET}[${C_NUM}06${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b    ${C_BRACKET}[${C_NUM}16${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b\n" "SLOW/FLASHDNS" "$sts_slow" "BHTTP (BHP1/TLS)" "$sts_bhttp"
         printf "  ${C_BRACKET}[${C_NUM}07${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b    ${C_BRACKET}[${C_NUM}17${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b\n" "UDP CRIS (v1)" "$sts_hyst" "HCR RELAY" "$sts_hcr"
         printf "  ${C_BRACKET}[${C_NUM}08${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b    ${C_BRACKET}[${C_NUM}18${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b\n" "UDP HYSTERIA v2" "$sts_hy2" "TROJAN-GO" "$sts_trojan"
         printf "  ${C_BRACKET}[${C_NUM}09${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b    ${C_BRACKET}[${C_NUM}19${C_BRACKET}]${NC} ${C_ARROW}➮${NC} %-17s %b\n" "UDP CUSTOM" "$sts_udpc" "UDP ZIVPN" "$sts_ziv"
@@ -5223,6 +5231,8 @@ exportar_servidor_gen() {
 
     local slowdns_ns; slowdns_ns=$(cat /etc/slowdns/ns.txt 2>/dev/null || echo "No configurado")
     local slowdns_pub; slowdns_pub=$(cat /etc/slowdns/server.pub 2>/dev/null || echo "No configurado")
+    local flash_dom; flash_dom=$(cat /etc/flashdns/domains.txt 2>/dev/null || echo "f.${slowdns_ns}")
+    local flash_key32; flash_key32=$(cat /etc/flashdns/encrypt_key.txt 2>/dev/null || echo "No configurado")
 
     echo -e "${SSHPLUS_CYAN}============================================================${SCOLOR}"
     echo -e "           ${BLUE}DATOS PARA IMPORTAR EN EL GEN (APP ANDROID)${SCOLOR}"
@@ -5235,6 +5245,8 @@ exportar_servidor_gen() {
     printf " • BadVPN UDPGW:        ${GREEN}%-35s${NC}\n" "7300"
     printf " • SlowDNS NameServer:  ${GREEN}%-35s${NC}\n" "${slowdns_ns}"
     printf " • SlowDNS Clave Pub:   ${GREEN}%-35s${NC}\n" "${slowdns_pub}"
+    printf " • FlashDNS Dominio:    ${GREEN}%-35s${NC}\n" "${flash_dom}"
+    printf " • FlashDNS Key (32h):  ${GREEN}%-35s${NC}\n" "${flash_key32}"
     echo -e "${SSHPLUS_CYAN}============================================================${SCOLOR}"
     echo ""
     echo -e "${YELLOW}JSON para agregar en el GEN (ServerEditorActivity):${NC}"
@@ -5705,7 +5717,7 @@ menu_optimizacion_sistema() {
             6|06)
                 clear
                 echo -e "\033[1;32mReiniciando todos los servicios de red...\033[0m"
-                systemctl restart sshd ssh dropbear stunnel4 badvpn-udpgw hysteria slowdns bhttp-server udp-custom 2>/dev/null || true
+                systemctl restart sshd ssh dropbear stunnel4 badvpn-udpgw hysteria slowdns flashdns-master dns-demux bhttp-server udp-custom 2>/dev/null || true
                 echo -e "\033[1;32m[✔] Servicios reiniciados y sincronizados!\033[0m"
                 pause
                 ;;

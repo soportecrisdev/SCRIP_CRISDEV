@@ -3025,12 +3025,16 @@ menu_hysteria2() {
 			else
 				sts8="\033[1;31mx "
 			fi
-			[[ "$(systemctl is-active slowdns 2>/dev/null)" = "active" || "$(pgrep -f 'dnstt-server.*slowdns|dnstt-server.*server.key' 2>/dev/null | wc -l)" != "0" ]] && {
+			[[ "$(systemctl is-active slowdns 2>/dev/null)" = "active" || "$(systemctl is-active flashdns-master 2>/dev/null)" = "active" || "$(pgrep -f 'dnstt-server.*slowdns|dnstt-server.*server.key|masterdnsvpn-server' 2>/dev/null | wc -l)" != "0" ]] && {
 				_slow_pt=""
 				[[ -f /etc/slowdns/slowdns.conf ]] && _slow_pt="$(grep '^SLOW_PORT=' /etc/slowdns/slowdns.conf 2>/dev/null | head -1 | cut -d= -f2 | tr -d '"')"
 				[[ -z "${_slow_pt// }" ]] && _slow_pt="$(pgrep -af 'dnstt-server' 2>/dev/null | grep -oE -- '-udp :[0-9]+' | head -1 | grep -oE '[0-9]+')"
 				[[ -z "${_slow_pt// }" ]] && _slow_pt="5300"
-				echo -e "\033[1;32mSERVICIO: \033[1;33mSLOWDNS \033[1;32mPUERTO: \033[1;37m${_slow_pt}"
+				if systemctl is-active flashdns-master >/dev/null 2>&1; then
+					echo -e "\033[1;32mSERVICIO: \033[1;33mSLOWDNS / FLASHDNS \033[1;32mPUERTO: \033[1;37m53 -> 5355 (5300/5302)"
+				else
+					echo -e "\033[1;32mSERVICIO: \033[1;33mSLOWDNS \033[1;32mPUERTO: \033[1;37m${_slow_pt}"
+				fi
 				sts9="\033[1;32mo "
 			} || {
 				sts9="\033[1;31mx "
@@ -3214,7 +3218,7 @@ menu_hysteria2() {
 			sshplus_opt_pair "3" "SSL TUNNEL" "$sts3" "12" "WEBSOCKET-CORRECT" "$wssts"
 			sshplus_opt_pair "4" "DROPBEAR" "$sts2" "13" "SSLH MULTIPLEX" "$sts7"
 			sshplus_opt_pair "5" "V2RAY" "$xv2ray" "14" "SQUID PROXY" "$sts1"
-			sshplus_opt_pair "6" "SLOWDNS" "$sts9" "15" "CHISEL" "$sts8"
+			sshplus_opt_pair "6" "SLOW / FLASHDNS" "$sts9" "15" "CHISEL" "$sts8"
 			sshplus_opt_pair "7" "UDP CRIS" "$hysteriasts" "16" "BHTTP (BHP1/TLS)" "$bhttpsts"
 			sshplus_opt_pair "8" "HYSTERIA v2" "$hy2sts" "17" "HCR RELAY" "$hcrsts"
 			sshplus_opt_pair "9" "UDP CUSTOM" "$udpcsts" "18" "TROJAN-GO" "$trojansts"

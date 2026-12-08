@@ -66,12 +66,27 @@ check_and_heal() {
         fi
     fi
 
-    # 6. SlowDNS (dnstt-server)
-    if [[ -f /etc/systemd/system/slowdns.service ]]; then
+    # 6. SlowDNS (dnstt-server) + FlashDNS (MasterDnsVPN) + dns-demux
+    if [[ -f /etc/systemd/system/slowdns.service ]] && systemctl is-enabled --quiet slowdns 2>/dev/null; then
         if ! systemctl is-active --quiet slowdns 2>/dev/null && ! pgrep -x dnstt-server >/dev/null 2>&1; then
             systemctl restart slowdns 2>/dev/null || true
-            /etc/slowdns/iptables.sh apply 2>/dev/null || true
+            /etc/slowdns/iptables.sh apply slow 2>/dev/null || true
             log_event "⚠️ ALERTA: SlowDNS (DNSTT 5300/53) estaba caído. ¡Auto-recuperado con éxito!"
+        fi
+    fi
+
+    if [[ -f /etc/systemd/system/flashdns-master.service ]] && systemctl is-enabled --quiet flashdns-master 2>/dev/null; then
+        if ! systemctl is-active --quiet flashdns-master 2>/dev/null && ! pgrep -x masterdnsvpn-server >/dev/null 2>&1; then
+            systemctl restart flashdns-master 2>/dev/null || true
+            log_event "⚠️ ALERTA: FlashDNS (MasterDnsVPN 5302) estaba caído. ¡Auto-recuperado con éxito!"
+        fi
+    fi
+
+    if [[ -f /etc/systemd/system/dns-demux.service ]] && systemctl is-enabled --quiet dns-demux 2>/dev/null; then
+        if ! systemctl is-active --quiet dns-demux 2>/dev/null && ! pgrep -x dns-demux >/dev/null 2>&1; then
+            systemctl restart dns-demux 2>/dev/null || true
+            /etc/flashdns/iptables.sh apply demux 2>/dev/null || true
+            log_event "⚠️ ALERTA: dns-demux (UDP 53->5355) estaba caído. ¡Auto-recuperado con éxito!"
         fi
     fi
 

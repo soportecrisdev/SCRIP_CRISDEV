@@ -618,6 +618,25 @@ else
 fi
 chmod +x /bin/* /bin/v2ray/* "$INSTALL_DIR/Modulos/v2ray/"* 2>/dev/null || true
 
+# Instalar gestor FlashDNS + codigo fuente dns-demux
+mkdir -p /opt/dns-demux /usr/local/bin
+if [[ -f "./install_fastdns.sh" ]]; then
+    cp -af ./install_fastdns.sh /usr/local/bin/install_fastdns 2>/dev/null || true
+else
+    curl -fsSL "$REPO_RAW/install_fastdns.sh" -o /usr/local/bin/install_fastdns 2>/dev/null || \
+    wget -q "$REPO_RAW/install_fastdns.sh" -O /usr/local/bin/install_fastdns 2>/dev/null || true
+fi
+chmod +x /usr/local/bin/install_fastdns 2>/dev/null || true
+ln -sfn /usr/local/bin/install_fastdns /bin/install_fastdns 2>/dev/null || true
+
+if [[ -f "./dns-demux/main.go" ]]; then
+    cp -af ./dns-demux/main.go /opt/dns-demux/main.go 2>/dev/null || true
+    [[ -f "./dns-demux/go.mod" ]] && cp -af ./dns-demux/go.mod /opt/dns-demux/go.mod 2>/dev/null || true
+else
+    curl -fsSL "$REPO_RAW/dns-demux/main.go" -o /opt/dns-demux/main.go 2>/dev/null || true
+    curl -fsSL "$REPO_RAW/dns-demux/go.mod" -o /opt/dns-demux/go.mod 2>/dev/null || true
+fi
+
 # Copiar optimizador manual de RAM sin programar drop_caches cada hora
 if [[ -f "/bin/optimizar_vps.sh" ]]; then
     cp -af "/bin/optimizar_vps.sh" /usr/local/bin/optimizar_vps.sh 2>/dev/null || true
